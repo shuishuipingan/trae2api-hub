@@ -1,3 +1,10 @@
+## [Unreleased]
+
+### 修复
+
+- 模型目录改为优先读取官方实时接口 `GET /api/remote/v1/models?functions=chat_v3,builder_v3,builder`（当前客户端 `model_list_by_function` 数据面），不再以静态快照为主。CN / INTL 共用该路径，INTL 自动尝试 `core-normal.trae.ai` / `coresg-normal.trae.ai` 备选主机；失败仍回落本地快照。
+- 实时目录新增模型会带 `catalog_only` 标记：目录可见，但在推理通道接入前 `/v1/models` 明确标为不可用，避免客户端选中后收到 4023。实时目录不再返回的旧模型也标为不可用。
+
 ## [1.7.2] - 2026-11-23
 
 ### 修复

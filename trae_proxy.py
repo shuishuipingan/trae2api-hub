@@ -3378,19 +3378,50 @@ def fetch_models_merged():
 
 
 def read_dynamic_models(realm=None):
-    """Trae model_list 动态拉取（PROTOCOL §八）。失败返回 []（回落快照）。
+    """Trae 实时模型目录（官方 model_list_by_function 数据面）。
 
-    CN：POST {core}/api/ide/v1/model_list body {"type":"chat"} -> model_configs[]
-    INTL：该 host/path 未注册，返回 403 no schema found -> 走本机缓存/快照。
-    鉴权失败（HTTP 401/403 且不是 no-schema）时先刷新一次 token 再重试。
+    首选 GET {core}/api/remote/v1/models?functions=...（CN/INTL 通吃）；
+    旧版 trae_client 或该接口失败时，CN 再回落到旧 model_list。
+    失败返回 []，由调用方回退本地快照。
     """
     r = trae_realm(realm or CURRENT_REALM)
-    if r == "intl":
-        # 国际版 model_list 未注册（403 no schema found），直接走内置快照：
-        # 既省上游压力，也避免 403 触发一次无意义的 token 刷新。
-        return []
     account = POOL.pick(realm=r) if POOL else None
     if account is None:
+        return []
+
+    remote = getattr(_trae_client, "fetch_remote_models", None)
+    if callable(remote):
+        try:
+            models = remote(account, r)
+        except Exception as exc:
+            log("remote model discovery failed on %s: %s"
+                % (r, str(exc)[:160]), level="WARN", tag="models")
+            models = []
+        out = []
+        for m in models or []:
+            if not isinstance(m, dict):
+                continue
+            mid = m.get("name") or m.get("id") or m.get("key")
+            if not mid:
+                continue
+            row = dict(m)
+            row["id"] = mid
+            row.setdefault("name", mid)
+            row.setdefault("display_name", m.get("display_name") or mid)
+            out.append((mid, row))
+        if out:
+            log("model discovery ok: %d chat models from %s remote catalog"
+                % (len(out), r), tag="models")
+            try:
+                save_discovery(r, [{"key": mid, "meta": dict(meta or {})}
+                                   for mid, meta in out], source="dynamic")
+            except Exception:
+                pass
+            return out
+
+    if r == "intl":
+        # 国际版旧 model_list 未注册（403 no schema found）；实时目录失败时
+        # 直接走内置快照，避免再打一次必失败的旧接口。
         return []
     body = json.dumps({"type": "chat"}).encode("utf-8")
     payload = None
@@ -3555,11 +3586,37 @@ def model_entry(mid, meta, realm=None):
     item["display_name"] = display_name
     catalog_available = meta.get("available")
     pool_available = model_availability(mid, realm, meta)
-    if mid in SOLO_AGENT_MODELS:
+    if realm == "cn" and mid not in SOLO_AGENT_MODELS:
+        # CN 的 chat 面只有 SOLO 通道可用；raw_chat 对 CN chat 模型返回 4023。
+        # 实时目录里新出现、但 SOLO 集合还没接入的模型必须如实标不可用。
+        item["available"] = False
+        item["catalog_only"] = True
+        item["access"] = "catalog_only"
+        item["disabled_reason"] = (
+            "官方实时目录已上线该模型，但当前网关的推理通道尚未接入；"
+            "可以先用官方客户端，暂不能通过本网关调用。")
+    elif mid in SOLO_AGENT_MODELS:
         # These models are served by the portable SOLO channel; they are not
         # raw_chat-only and no longer need the desktop App.
-        item["available"] = bool(pool_available)
-        item["access"] = "solo"
+        if catalog_available is False:
+            item["available"] = False
+            item["catalog_only"] = True
+            item["access"] = "catalog_only"
+            item["disabled_reason"] = (
+                "官方实时目录当前未返回该模型；它可能已下线，"
+                "或只对其它客户端开放。")
+        else:
+            item["available"] = bool(pool_available)
+            item["access"] = "solo"
+    elif meta.get("catalog_only"):
+        # 官方实时目录已经上线，但当前网关还没有对应的推理通道。
+        # 如实标为不可用，避免客户端选中后收到 4023。
+        item["available"] = False
+        item["catalog_only"] = True
+        item["access"] = "catalog_only"
+        item["disabled_reason"] = (
+            "官方实时目录已上线该模型，但当前网关的推理通道尚未接入；"
+            "可以先用官方客户端，暂不能通过本网关调用。")
     elif catalog_available is None:
         item["available"] = bool(pool_available)
     else:
@@ -3568,9 +3625,8 @@ def model_entry(mid, meta, realm=None):
             item["catalog_only"] = True
             item["access"] = "client_catalog"
             item["disabled_reason"] = (
-                "官方客户端目录中存在该模型；但当前账号的 raw_chat model_list "
-                "未返回它。网关暂未接入 Agent 通道，直接请求会返回 4023；"
-                "这不等于账号套餐不可用。")
+                "官方实时目录当前未返回该模型；它可能已下线，"
+                "或只对其它客户端开放。")
     if realm == "intl" and mid in INTL_UNAVAILABLE_MODELS:
         item["available"] = False
         item["catalog_only"] = True

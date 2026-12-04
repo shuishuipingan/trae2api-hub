@@ -778,20 +778,32 @@ def set_account_provider(fn):
 
 
 def _default_fetcher(realm, account=None):
-    """默认取数：trae_client.fetch_model_list（协议层，零依赖 urllib）。"""
+    """默认取数：官方实时目录 /api/remote/v1/models（model_list_by_function）。
+
+    优先使用当前客户端 UI 的目录接口；旧版 trae_client 没有该实现时才回落到
+    旧 model_list。两者都失败时由 available_models() 回退本地快照。
+    """
     try:
         import trae_client
     except Exception as exc:                              # noqa: BLE001
         raise DynamicUnavailable("trae_client 不可用(%s)"
                                  % exc.__class__.__name__)
-    fetch = getattr(trae_client, "fetch_model_list", None)
-    if fetch is None:
-        raise DynamicUnavailable("trae_client.fetch_model_list 未实现")
     if account is None and _account_provider is not None:
         try:
             account = _account_provider(realm)
         except Exception:                                 # noqa: BLE001
             account = None
+
+    fetch_remote = getattr(trae_client, "fetch_remote_models", None)
+    if callable(fetch_remote):
+        try:
+            return fetch_remote(account, realm)
+        except TypeError:
+            return fetch_remote(account)
+
+    fetch = getattr(trae_client, "fetch_model_list", None)
+    if fetch is None:
+        raise DynamicUnavailable("trae_client.fetch_model_list 未实现")
     try:
         payload = fetch(account, realm)
     except TypeError:
@@ -817,47 +829,127 @@ def _coerce_model_list(payload):
 coerce_model_list = _coerce_model_list
 
 
+def _normalize_live_raw(raw):
+    """把实时目录的原始模型对象归一成快照同形态的输入。
+
+    实时接口的 ``features`` 是 JSON 字符串，``status`` 可能缺省（缺省=可用）；
+    旧动态 model_list 没有这些字段，保持原样即可。
+    """
+    item = dict(raw)
+    feats = item.get("features")
+    if isinstance(feats, str):
+        try:
+            item["features"] = json.loads(feats)
+        except Exception:                                 # noqa: BLE001
+            item["features"] = {}
+    if not isinstance(item.get("features"), dict):
+        item["features"] = {}
+    if item.get("status") is None:
+        item["status"] = True
+    if item.get("selectable") is None:
+        item["selectable"] = True
+    return item
+
+
+def _apply_live_fields(entry, raw):
+    """把实时字段合并进已有快照 entry；只覆盖上游真的给出的字段。"""
+    feats = raw.get("features") if isinstance(raw.get("features"), dict) else {}
+    rec = raw.get("reasoning_effort_config") \
+        if isinstance(raw.get("reasoning_effort_config"), dict) else {}
+
+    for field in ("display_name", "model_type", "is_default", "is_new",
+                  "is_beta", "status", "selectable", "max_tokens",
+                  "config_source", "is_preset", "max_mode", "icon"):
+        if field in raw and raw.get(field) is not None:
+            entry[field] = raw[field]
+
+    if raw.get("multimodal") is not None:
+        entry["multimodal"] = bool(raw.get("multimodal"))
+    elif isinstance(feats.get("multimodal"), dict):
+        entry["multimodal"] = bool(feats["multimodal"].get("enable"))
+
+    if rec:
+        entry["thinking"] = {
+            "supported": bool(rec.get("support_thinking")),
+            "options": list(rec.get("options") or ()),
+            "default_level": rec.get("default_level"),
+        }
+    elif isinstance(feats.get("reasoning"), dict):
+        current = entry.get("thinking") if isinstance(entry.get("thinking"), dict) else {}
+        entry["thinking"] = {
+            "supported": bool(feats["reasoning"].get("enable")),
+            "options": list(current.get("options") or ()),
+            "default_level": current.get("default_level"),
+        }
+
+    cws = raw.get("context_window_size") \
+        if isinstance(raw.get("context_window_size"), dict) else {}
+    toks = raw.get("context_window_tokens") \
+        if isinstance(raw.get("context_window_tokens"), dict) else {}
+    if cws or toks:
+        entry["context_window"] = _as_int(cws.get("default")) or _as_int(toks.get("dev"))
+        entry["context_window_max"] = _max_of(cws.get("max")) or _as_int(toks.get("max"))
+
+    rate = ((feats.get("consumption_rate") or {}).get("data") or {}).get("rate")
+    if isinstance(rate, (int, float)):
+        entry["consumption_rate"] = rate
+
+    if raw.get("status") is not None or raw.get("selectable") is not None:
+        entry["enabled"] = (bool(raw.get("status", True))
+                            and raw.get("selectable") is not False)
+    return entry
+
+
 def _merge_dynamic(realm, items, source_tag):
     """动态条目整形：**上游 name 原样作 key**，快照只补元数据。
 
     这里绝不对动态 name 做解析：上游说它叫 deepseek-V3，那就是 deepseek-V3；
     把它"归一"成快照里的 deepseek-V3.1 会让聊天请求直接 4023。
+
+    实时目录（/api/remote/v1/models）带 context_window_tokens、reasoning 等
+    元数据；旧 model_list 只有基础字段。两种输入都走这里：
+      · 快照里已有的 key：以快照为底，实时字段覆盖（显示名/上下文/思考等）；
+      · 快照里没有的 key：作为新条目追加，并标记 catalog_only（传输层未接）。
     """
     index = _index(realm)
     merged = []
     for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        raw = _normalize_live_raw(raw)
         key = str(raw.get("name") or "").strip()
         if not key:
             continue
+        functions = raw.get("functions") if isinstance(raw.get("functions"), list) else []
+        group = str(raw.get("chat_function") or raw.get("function") or "").strip()
+        groups = [str(g).strip() for g in functions if str(g).strip()]
+        if group and group not in groups:
+            groups.insert(0, group)
+
         base = index.by_key.get(key)
         if base is not None:
             entry = dict(base)
             entry["groups"] = list(base.get("groups") or ())
+            for name in groups:
+                if name not in entry["groups"]:
+                    entry["groups"].append(name)
             entry["aliases"] = list(base.get("aliases") or ())
             entry["thinking"] = dict(base.get("thinking") or {})
+            _apply_live_fields(entry, raw)
+            entry["catalog_only"] = False
+            entry["transport_known"] = True
         else:
-            entry = {"upstream_key": key, "key": key, "name": key,
-                     "display_name": str(raw.get("display_name") or key),
-                     "aliases": [key], "groups": [], "chat": True,
-                     "realm": realm, "price": None, "consumption_rate": None,
-                     "thinking": {"supported": None, "options": [],
-                                  "default_level": None},
-                     "context_window": None, "context_window_max": None,
-                     "max_tokens": None, "is_new": None, "is_beta": None,
-                     "model_type": None, "multimodal": None,
-                     "is_default": None, "status": None}
-        for field in ("display_name", "model_type", "multimodal", "is_default",
-                      "status", "is_new", "selectable", "max_tokens",
-                      "context_window_size", "context_window_tokens"):
-            if raw.get(field) is not None:
-                entry[field] = raw[field]
+            entry = normalize_model(raw, groups)
+            entry["enabled"] = (bool(raw.get("status", True))
+                                and raw.get("selectable") is not False)
+            entry["catalog_only"] = True
+            entry["transport_known"] = False
+
         entry["chat"] = True
         entry["realm"] = realm
         entry["dynamic"] = True
         entry["dynamic_source"] = source_tag
-        if raw.get("status") is not None:
-            entry["enabled"] = (bool(raw.get("status"))
-                                and raw.get("selectable") is not False)
+        entry["available"] = True
         entry["aliases"] = _aliases_for(key, entry.get("display_name"))
         merged.append(entry)
     return merged
@@ -937,15 +1029,16 @@ def available_models(realm, account=None, fetcher=None, refresh=False,
                      ttl=None, merge=True, with_source=False):
     """该区"当前可用"模型条目。
 
-    国内版优先上游 POST /api/ide/v1/model_list（body {"type":"chat"}）：
-    那是账号**此刻真正能调用**的清单，字段优先于快照；拉取失败（模块缺失 /
-    无账号 / 上游拒绝）回落本地快照。国际版该接口 403 no schema found
-    （PROTOCOL §8），直接走快照。
+    优先请求官方实时目录 ``GET /api/remote/v1/models?functions=...``（当前
+    Trae 客户端的 ``model_list_by_function`` 数据面）；CN / INTL 都走同一条
+    路径，INTL 会自动尝试 ``core-normal.trae.ai`` 等备选主机。拉取失败（模块
+    缺失 / 无账号 / 上游拒绝）回落本地快照。
 
     口径（merge=True，默认）——**动态清单才是"可用集"，快照只做展示/回退**：
       · 动态里有的 key      -> available=True，字段用动态值覆盖（快照补上下文）；
       · 动态里没有的快照条目 -> 保留展示，available=False（明确"不可用"）；
-      · 动态里快照没有的 key -> 追加，available=True，缺的字段就是 None（不猜）。
+      · 动态里快照没有的 key -> 追加，available=True，并标 catalog_only
+        （当前网关传输层还没接入，/v1/models 会把它标为不可用）。
     merge=False 时只返回动态清单（上游此刻能调用的全部）。
     source：成功 = "dynamic"；失败 = "snapshot:<原因>"。
 
@@ -966,7 +1059,7 @@ def available_models(realm, account=None, fetcher=None, refresh=False,
         items = _coerce_model_list(fetch(realm, account))
         if not items:
             raise DynamicUnavailable("上游返回空清单")
-        live = _merge_dynamic(realm, items, "model_list")
+        live = _merge_dynamic(realm, items, "remote_models")
         note_live_models(realm, live)
         models = _surface_models(realm, live) if merge else [
             dict(m, available=True) for m in live]
@@ -1004,13 +1097,15 @@ def _surface_models(realm, live_entries):
         entry["dynamic"] = found is not None
         if found is not None:
             for field, value in found.items():
-                if field in ("groups", "aliases", "thinking"):
+                if field in ("groups", "aliases"):
                     continue
                 if value is not None:
                     entry[field] = value
             entry["groups"] = list(base.get("groups") or ())
+            for group in found.get("groups") or ():
+                if group not in entry["groups"]:
+                    entry["groups"].append(group)
             entry["aliases"] = list(base.get("aliases") or ())
-            entry["thinking"] = dict(base.get("thinking") or {})
         out.append(entry)
     for entry in live.values():
         entry = dict(entry)
@@ -1257,6 +1352,45 @@ def selftest(verbose=True):
           and live_entry_v3["known"] is True,
           live_entry_v3["upstream_key"])
 
+
+    # --- 实时目录字段：context / thinking / rate / catalog_only ---
+    fake_remote = [{
+        "name": "glm-5.4", "display_name": "GLM-5.4", "multimodal": True,
+        "status": True, "selectable": True, "functions": ["chat_v3"],
+        "features": json.dumps({
+            "multimodal": {"enable": True},
+            "reasoning": {"enable": True},
+            "consumption_rate": {"enable": True, "data": {"rate": 0.78}},
+        }),
+        "context_window_tokens": {"dev": 116000, "max": 1000000},
+        "reasoning_effort_config": {
+            "support_thinking": True,
+            "options": ["light", "high", "extra_high"],
+            "default_level": "high",
+        },
+    }]
+    remote_models, remote_src = available_models(
+        "cn", fetcher=lambda realm, account: fake_remote,
+        refresh=True, with_source=True)
+    remote_map = {m["upstream_key"]: m for m in remote_models}
+    glm54 = remote_map.get("glm-5.4") or {}
+    check("实时目录: source=dynamic", remote_src == "dynamic", remote_src)
+    check("实时目录: 新模型追加且标 catalog_only",
+          glm54.get("catalog_only") is True
+          and glm54.get("transport_known") is False,
+          (glm54.get("catalog_only"), glm54.get("transport_known")))
+    check("实时目录: context_window_tokens -> context_window",
+          glm54.get("context_window") == 116000
+          and glm54.get("context_window_max") == 1000000,
+          (glm54.get("context_window"), glm54.get("context_window_max")))
+    check("实时目录: reasoning_effort_config -> thinking",
+          glm54.get("thinking", {}).get("options")
+          == ["light", "high", "extra_high"]
+          and glm54.get("thinking", {}).get("default_level") == "high",
+          glm54.get("thinking"))
+    check("实时目录: features JSON 里的 consumption_rate",
+          glm54.get("consumption_rate") == 0.78,
+          glm54.get("consumption_rate"))
 
     fallback, fb_src = available_models(
         "cn", fetcher=lambda realm, account: (_ for _ in ()).throw(

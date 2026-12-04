@@ -6000,7 +6000,7 @@ function renderAvailableModels(){
   if(!tb) return;
   const countEm = document.getElementById('availModelCount');
   if(countEm){
-    const openN = MODELS_DATA.filter(m => m.enabled !== false).length;
+    const openN = MODELS_DATA.filter(m => m.enabled !== false && m.available !== false).length;
     countEm.textContent = '(共 ' + MODELS_DATA.length + ' 个 · 开放 ' + openN + ' 个)';
   }
   if(!MODELS_DATA.length){
@@ -6134,8 +6134,10 @@ function renderAvailableModels(){
         + '">仅' + (excl === 'intl' ? '国际版' : '国内版') + '</span>'
       : '';
     const idLines = ['<div><b>' + esc(m.id) + '</b>' + exclBadge + '</div>'];
-    if(m.enabled === false){
-      const reason = m.disabled_reason || '需要升级或购买千问官方套餐开放';
+    const enabledOff = m.enabled === false;
+    const reason = m.disabled_reason
+      || (enabledOff ? '需要升级或购买千问官方套餐开放' : '');
+    if(reason && (enabledOff || m.catalog_only || m.available === false)){
       idLines.push('<div style="margin-top:3px"><span class="badge warn" title="' + esc(reason)
         + (m.disabled_message_key ? ' (官方 key: ' + esc(m.disabled_message_key) + ')' : '') + '">'
         + esc(reason) + '</span></div>');
