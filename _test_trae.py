@@ -913,6 +913,20 @@ def test_routing():
     else:
         skip("model_entry 可用性口径", "model_entry 未交付")
 
+    filter_fn = getattr(proxy, "filter_visible_models", None)
+    if callable(filter_fn):
+        rows = [{"id": "ok", "available": True},
+                {"id": "blocked", "available": False},
+                {"id": "unknown", "available": None}]
+        default_ids = [m.get("id") for m in filter_fn(rows)]
+        full_ids = [m.get("id") for m in filter_fn(rows, True)]
+        check("默认 /v1/models 隐藏 available=False",
+              default_ids == ["ok", "unknown"], default_ids)
+        check("include_unavailable=1 保留全部",
+              full_ids == ["ok", "blocked", "unknown"], full_ids)
+    else:
+        skip("/v1/models 可见性过滤", "filter_visible_models 未交付")
+
 
 # ===========================================================================
 # [5] 工具标记转换 · PROTOCOL §七

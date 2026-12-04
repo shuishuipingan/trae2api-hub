@@ -3941,6 +3941,18 @@ def model_entry(mid, meta, realm=None):
     return item
 
 
+def filter_visible_models(rows, include_unavailable=False):
+    """客户端可见模型列表：默认隐藏 available=False 的目录条目。
+
+    `catalog_only` / 已下线模型仍保留在 `?include_unavailable=1` 和看板里，
+    但普通 OpenAI 客户端默认看不到它们，避免选中后收到 4023/2001。
+    """
+    if include_unavailable:
+        return list(rows or ())
+    return [m for m in (rows or ())
+            if not isinstance(m, dict) or m.get("available") is not False]
+
+
 # ---------------------------------------------------------------------------
 # 请求清洗与归一化
 # ---------------------------------------------------------------------------
@@ -10313,31 +10325,38 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(502, str(exc))
             merge = str((query.get("merge_realms") or [""])[0]).lower() in (
                 "1", "true", "yes", "on")
+            include_unavailable = str(
+                (query.get("include_unavailable") or [""])[0]).lower() in (
+                "1", "true", "yes", "on")
             if merge:
                 # #26 步4：两区并集（**opt-in**）。默认必须保持单区视图 ——
                 # 否则 _verify_models 与既有客户端会看到「多出来的」别区模型。
                 merged = fetch_models_merged()
-                data = [model_entry(mid, meta, realm=r)
-                        for mid, meta, r in merged]
+                all_data = [model_entry(mid, meta, realm=r)
+                            for mid, meta, r in merged]
                 qoder_rows = self._qoder_visible_models("all")
-                data.extend(qoder_rows)
+                all_data.extend(qoder_rows)
+                data = filter_visible_models(all_data, include_unavailable)
                 return self._json(200, {
                     "object": "list", "data": data,
                     "realm": "all", "merged": True,
                     "count": len(data),
                     "available_count": sum(1 for m in data
                                            if m.get("available") is True),
+                    "all_count": len(all_data),
+                    "hidden_count": len(all_data) - len(data),
                     "qoder_count": len(qoder_rows),
                     "realms": ["cn", "intl"]})
-            data = [model_entry(mid, meta, realm=req_realm)
-                    for mid, meta in entries]
+            all_data = [model_entry(mid, meta, realm=req_realm)
+                        for mid, meta in entries]
             # Qoder CN 作为第三个上游并进来。它是 opt-in 之外的默认行为，
             # 但**只在凭据可读时**才列——列了却调不通比不列更糟。
             # 名字带 `qoder/` 前缀，避免和 Trae 的 GLM-5.3 / Kimi-K3 撞名：
             # 两家都有 GLM-5.3，同名会让客户端选到错的那家。
             qoder_rows = self._qoder_visible_models(req_realm)
             if qoder_rows:
-                data = data + qoder_rows
+                all_data = all_data + qoder_rows
+            data = filter_visible_models(all_data, include_unavailable)
             try:
                 try:
                     catalog_source = trae_catalog.available_source(req_realm)
@@ -10352,6 +10371,8 @@ class Handler(BaseHTTPRequestHandler):
                 "count": len(data),
                 "available_count": sum(1 for m in data
                                        if m.get("available") is True),
+                "all_count": len(all_data),
+                "hidden_count": len(all_data) - len(data),
                 "qoder_count": len(qoder_rows),
                 "catalog_source": catalog_source})
         if path in ("/usage", "/v1/usage"):

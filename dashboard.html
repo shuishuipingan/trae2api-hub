@@ -5976,7 +5976,7 @@ async function loadModels(){
   renderModelCatalogRealm(realm,hit?'显示缓存，正在刷新…':'正在加载模型…');
   const table=document.getElementById('modelsTable');if(table)table.setAttribute('aria-busy','true');
   try{
-    const r = await getJSON('/v1/models?realm=' + encodeURIComponent(realm));
+    const r = await getJSON('/v1/models?include_unavailable=1&realm=' + encodeURIComponent(realm));
     if(request!==MODEL_CATALOG_REQUEST)return;
     MODELS_CACHE[realm] = Array.isArray(r.data) ? r.data : [];
     if(request===MODEL_CATALOG_REQUEST && getModelCatalogRealm()===realm){

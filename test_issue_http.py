@@ -348,7 +348,7 @@ def main():
         original_fetch = P.fetch_models
         P.fetch_models = lambda realm=None: list(fixture_models)
         try:
-            code, doc, _ = http.request("GET", "/v1/models")
+            code, doc, _ = http.request("GET", "/v1/models?include_unavailable=1")
         finally:
             P.fetch_models = original_fetch
         check("GET /v1/models -> 200", code == 200, code)
@@ -507,7 +507,7 @@ def main():
             original_fetch = P.fetch_models
             P.fetch_models = lambda realm=None: [(mid, meta)]
             try:
-                code, doc, _ = http.request("GET", "/v1/models")
+                code, doc, _ = http.request("GET", "/v1/models?include_unavailable=1")
             finally:
                 P.fetch_models = original_fetch
             entry = ((doc or {}).get("data") or [{}])[0]
