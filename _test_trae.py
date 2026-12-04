@@ -523,6 +523,30 @@ def test_secrets():
                 else:
                     skip("落盘结构保留凭证（刷新 / 回写需要）", "to_dict 未交付")
 
+    # ---- 签到徽标字段（issue #16）----
+    if acc is not None:
+        today = time.strftime("%Y-%m-%d")
+        yesterday = time.strftime("%Y-%m-%d",
+                                  time.localtime(time.time() - 86400))
+        acc.extra = {"checkin": {"checked_in": True,
+                                 "at": today + " 08:00:00"}}
+        pub_today = acc.public()
+        check("public() checkedInToday 认当天签到",
+              pub_today.get("checkedInToday") is True,
+              pub_today.get("checkedInToday"))
+        check("public() lastCheckinDate 带当天日期",
+              pub_today.get("lastCheckinDate") == today,
+              pub_today.get("lastCheckinDate"))
+        acc.extra = {"checkin": {"checked_in": True,
+                                 "at": yesterday + " 08:00:00"}}
+        pub_old = acc.public()
+        check("public() 跨天不伪装今日已签到",
+              pub_old.get("checkedInToday") is False,
+              pub_old.get("checkedInToday"))
+        check("public() 跨天仍保留上次签到日期",
+              pub_old.get("lastCheckinDate") == yesterday,
+              pub_old.get("lastCheckinDate"))
+
     # ---- 账号池列表视图 ----
     pool_cls = getattr(acc_mod, "AccountPool", None)
     if not isinstance(pool_cls, type) or acc is None:

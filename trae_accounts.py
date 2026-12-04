@@ -143,6 +143,37 @@ def _now():
     return time.time()
 
 
+_CHECKIN_DAY_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
+
+
+def _checkin_day(value, now=None):
+    """签到时间 -> 本地日期字符串（YYYY-MM-DD）；无法识别返回空串。"""
+    text = str(value or "").strip()
+    match = _CHECKIN_DAY_RE.match(text)
+    if match:
+        return match.group(1)
+    epoch = normalize_epoch(value) if value not in (None, "") else 0
+    if epoch:
+        return time.strftime("%Y-%m-%d", time.localtime(epoch))
+    return ""
+
+
+def _checkin_state(account, now=None):
+    """从账号的 checkin 缓存算出「今日是否已签到」。
+
+    只认 checked_in=True 且日期等于本地当天的缓存；跨天后旧缓存仍然保留
+    日期用于展示，但不会再被当成「今日已签到」。
+    """
+    checkin = (getattr(account, "extra", {}) or {}).get("checkin") or {}
+    if not isinstance(checkin, dict):
+        return {"checked_in": False, "date": "", "today": False}
+    day = _checkin_day(checkin.get("at") or checkin.get("checkin_at"), now)
+    checked = bool(checkin.get("checked_in"))
+    today = time.strftime("%Y-%m-%d", time.localtime(now or _now()))
+    return {"checked_in": checked, "date": day,
+            "today": checked and day == today}
+
+
 def normalize_epoch(value):
     """把时间戳归一到 epoch 秒（int）；无法解析返回 0。
 
@@ -1693,6 +1724,7 @@ class Account(object):
         token_info = redact_token(self.token)
         refresh_info = redact_token(self.refresh_token)
         profile = self.account or {}
+        checkin_state = _checkin_state(self, now)
         return {
             # uid 只露后 4 位；uidHash 供接口定位，不可逆
             "uid": mask_uid(self.uid),
@@ -1742,6 +1774,8 @@ class Account(object):
             "usage": self.usage,
             "entitlement": self.entitlement,
             "credits": self._credit_view(self),
+            "checkedInToday": checkin_state["today"],
+            "lastCheckinDate": checkin_state["date"],
             "intlQuota": (self.extra or {}).get("intl_quota"),
             "intlQuotaState": self._intl_quota_state(
                 (self.extra or {}).get("intl_quota")),

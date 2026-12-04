@@ -7322,17 +7322,37 @@ function teamBadge(a){
     + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21h18"/><path d="M5 21V7l7-4 7 4v14"/><path d="M9 21v-6h6v6"/></svg>'
     + '企业' + (a.orgLabel ? (" · " + esc(a.orgLabel)) : "") + '</span>';
 }
-// 今日是否已签到（服务端 public() 的 checkedInToday / lastCheckinDate）
-// 今日是否已签到（服务端 public() 的 checkedInToday / lastCheckinDate）
+// 今日是否已签到：以后端 public() 的 checkedInToday（服务端本地日期）为准。
+// 兼容旧后端：只有 credits.checked_in / credits.checkin_at 时，用日期判断是否
+// 今天，避免跨天后把昨天缓存的签到状态显示成“今日已签到”。
+/* BEGIN-CHECKIN-CONTRACT */
+function localDayString(d){
+  d = d || new Date();
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0')
+    + '-' + String(d.getDate()).padStart(2, '0');
+}
+function checkinState(a, todayStr){
+  const credits = (a && a.credits) || {};
+  const rawDate = (a && a.lastCheckinDate) || credits.checkin_at || "";
+  const date = String(rawDate).slice(0, 10);
+  const today = todayStr || localDayString();
+  if(a && typeof a.checkedInToday === "boolean"){
+    return {done: a.checkedInToday, date: date};
+  }
+  const checked = !!credits.checked_in;
+  return {done: checked && date === today, date: date};
+}
 function checkinBadge(a){
-  if(a && a.checkedInToday){
+  const state = checkinState(a);
+  if(state.done){
     return '<span class="ck-badge done" title="今日已签到'
-      + (a.lastCheckinDate ? ("（" + esc(a.lastCheckinDate) + "）") : "") + '">'
+      + (state.date ? ("（" + esc(state.date) + "）") : "") + '">'
       + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>'
       + '今日已签到</span>';
   }
   return '<span class="ck-badge pending" title="今日尚未签到"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>今日未签到</span>';
 }
+/* END-CHECKIN-CONTRACT */
 
 // 最近一次积分变化：正=进账（签到 +100），负=消耗
 function creditsDeltaChip(a){

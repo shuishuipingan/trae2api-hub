@@ -37,11 +37,15 @@ function extract(startMarker, endMarker) {
 function loadContracts() {
   const importSrc = extract('/* BEGIN-IMPORT-CONTRACT', '/* END-IMPORT-CONTRACT */');
   const contextSrc = extract('/* BEGIN-CONTEXT-CONTRACT', '/* END-CONTEXT-CONTRACT */');
+  const checkinSrc = extract('/* BEGIN-CHECKIN-CONTRACT', '/* END-CHECKIN-CONTRACT */');
+  const esc = s => String(s ?? '');
   return new Function(
-    importSrc + '\n' + contextSrc + '\n' +
+    'esc',
+    importSrc + '\n' + contextSrc + '\n' + checkinSrc + '\n' +
     'return { normalizeImportPreview, summarizeImportResult, formatApiError, ' +
-    'contextKeyOf, contextLabelEquals, resolveContextSelection, contextBudgetNote };'
-  )();
+    'contextKeyOf, contextLabelEquals, resolveContextSelection, contextBudgetNote, ' +
+    'checkinState, checkinBadge, localDayString };'
+  )(esc);
 }
 
 let contracts = null;
@@ -51,6 +55,40 @@ check('抽取导入/上下文契约纯函数', () => {
   assert.strictEqual(typeof contracts.summarizeImportResult, 'function');
   assert.strictEqual(typeof contracts.formatApiError, 'function');
   assert.strictEqual(typeof contracts.resolveContextSelection, 'function');
+  assert.strictEqual(typeof contracts.checkinState, 'function');
+});
+
+check('签到徽标：后端只返回 credits.checked_in 也显示已签到（issue #16）', () => {
+  const today = contracts.localDayString();
+  const row = {credits: {checked_in: true, checkin_at: today + ' 11:24:03'}};
+  const state = contracts.checkinState(row, today);
+  assert.strictEqual(state.done, true);
+  assert.strictEqual(state.date, today);
+  assert.ok(contracts.checkinBadge(row).includes('今日已签到'));
+});
+
+check('签到徽标：跨天旧缓存不显示今日已签到', () => {
+  const row = {credits: {checked_in: true, checkin_at: '2000-01-01 23:59:59'}};
+  assert.strictEqual(contracts.checkinState(row, '2026-12-04').done, false);
+  assert.ok(contracts.checkinBadge(row).includes('今日未签到'));
+  assert.strictEqual(
+    contracts.checkinState({credits: {checked_in: true}}, '2026-12-04').done,
+    false,
+    '没有日期时不能猜成今天'
+  );
+});
+
+check('签到徽标：新后端 checkedInToday 优先于 credits 缓存', () => {
+  const row = {
+    checkedInToday: false,
+    lastCheckinDate: '2026-12-04',
+    credits: {checked_in: true, checkin_at: '2026-12-04 11:24:03'}
+  };
+  assert.strictEqual(contracts.checkinState(row, '2026-12-04').done, false);
+  assert.strictEqual(
+    contracts.checkinState({checkedInToday: true, lastCheckinDate: '2026-12-04'}, '2026-12-04').done,
+    true
+  );
 });
 
 check('所有内联脚本语法可编译', () => {

@@ -2484,6 +2484,19 @@ def run_checkin(account, gap=1.0, only_daily=False, claim_gap=None):
                        res.get("credits") or 0))
     else:
         logs.append("! [%s] 签到未生效：%s" % (name, res.get("message") or "未知原因"))
+    # 手动签到也要写回账号缓存：/accounts/checkin 随后会立刻返回新的
+    # account_views()，不落这份状态的话徽标要等下一次「刷新积分」才会变。
+    try:
+        account.extra = dict(getattr(account, "extra", {}) or {})
+        account.extra["checkin"] = {
+            "at": _iso(), "checked_in": bool(res.get("checked_in")),
+            "credits": res.get("credits"), "earned_credit": res.get("earned_credit") or 0,
+        }
+        save = getattr(account, "save", None)
+        if callable(save):
+            save()
+    except Exception:
+        pass
     return {
         "ok": bool(res.get("ok")),
         "logs": logs,

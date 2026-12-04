@@ -258,6 +258,17 @@ class DailyCheckinPacingTests(Issue6TestBase):
         self.assertFalse(result["ok"])
         self.assertTrue(any("trae_client" in line for line in result["logs"]))
 
+    def test_single_checkin_persists_state_for_badge(self):
+        account = FakeAccount("cn1")
+        client = FakeClient()
+        with mock.patch.object(trae_tasks, "_client_module", lambda: client):
+            result = trae_tasks.run_checkin(account)
+        self.assertTrue(result["ok"])
+        checkin = account.extra.get("checkin") or {}
+        self.assertTrue(checkin.get("checked_in"))
+        self.assertEqual(checkin.get("credits"), 100)
+        self.assertTrue(checkin.get("at"))
+
     def test_batch_daily_checkin_uses_pacing(self):
         accounts = [FakeAccount("cn1"), FakeAccount("cn2"),
                     FakeAccount("cn3")]
