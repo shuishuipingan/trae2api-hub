@@ -60,7 +60,7 @@ check('抽取导入/上下文契约纯函数', () => {
 
 check('签到徽标：后端只返回 credits.checked_in 也显示已签到（issue #16）', () => {
   const today = contracts.localDayString();
-  const row = {credits: {checked_in: true, checkin_at: today + ' 11:24:03'}};
+  const row = {credits: {checked_in: true, checkin_at: today}};
   const state = contracts.checkinState(row, today);
   assert.strictEqual(state.done, true);
   assert.strictEqual(state.date, today);
@@ -89,6 +89,23 @@ check('签到徽标：新后端 checkedInToday 优先于 credits 缓存', () => 
     contracts.checkinState({checkedInToday: true, lastCheckinDate: '2026-12-04'}, '2026-12-04').done,
     true
   );
+});
+
+check('签到徽标：旧后端时区、epoch、无效时间与当日未来值', () => {
+  const now = new Date(2026, 11, 5, 0, 15);
+  const earlier = new Date(2026, 11, 5, 0, 10);
+  const today = contracts.localDayString(now);
+  function done(at, checked = true){
+    return contracts.checkinState({credits: {checked_in: checked, checkin_at: at}}, today, now).done;
+  }
+  assert.strictEqual(done(earlier.toISOString()), true);
+  assert.strictEqual(done(earlier.getTime()), true);
+  assert.strictEqual(done(String(earlier.getTime() / 1000)), true);
+  assert.strictEqual(done(today + ' 00:16:00'), false);
+  assert.strictEqual(done(today + 'junk'), false);
+  assert.strictEqual(done(today + ' 27:00:00'), false);
+  assert.strictEqual(done(today + ' 00:10:00', 'false'), false);
+  assert.strictEqual(done('2026-12-04 23:59:59'), false);
 });
 
 check('所有内联脚本语法可编译', () => {

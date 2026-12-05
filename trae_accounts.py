@@ -143,35 +143,82 @@ def _now():
     return time.time()
 
 
-_CHECKIN_DAY_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
+def _checkin_timestamp(value):
+    """Parse check-in observations; legacy naive timestamps are server-local."""
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    try:
+        if isinstance(value, (int, float)) or re.fullmatch(r"\d+(?:\.\d+)?", text):
+            timestamp = float(value)
+            if timestamp > 1e11:
+                timestamp /= 1000.0
+        else:
+            if text.endswith(("Z", "z")):
+                text = text[:-1] + "+00:00"
+            timestamp = datetime.datetime.fromisoformat(text).timestamp()
+        # Validate against platform datetime bounds as well as NaN/Infinity.
+        datetime.datetime.fromtimestamp(timestamp)
+        return timestamp
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
 
 
-def _checkin_day(value, now=None):
-    """签到时间 -> 本地日期字符串（YYYY-MM-DD）；无法识别返回空串。"""
-    text = str(value or "").strip()
-    match = _CHECKIN_DAY_RE.match(text)
-    if match:
-        return match.group(1)
-    epoch = normalize_epoch(value) if value not in (None, "") else 0
-    if epoch:
-        return time.strftime("%Y-%m-%d", time.localtime(epoch))
-    return ""
+def _checkin_cache(account):
+    checkin = (getattr(account, "extra", {}) or {}).get("checkin")
+    return checkin if isinstance(checkin, dict) else {}
 
 
-def _checkin_state(account, now=None):
-    """从账号的 checkin 缓存算出「今日是否已签到」。
+def _checkin_observed_at(checkin):
+    return _checkin_timestamp(checkin.get("observed_at", checkin.get("at")
+                                        or checkin.get("checkin_at")))
 
-    只认 checked_in=True 且日期等于本地当天的缓存；跨天后旧缓存仍然保留
-    日期用于展示，但不会再被当成「今日已签到」。
-    """
-    checkin = (getattr(account, "extra", {}) or {}).get("checkin") or {}
-    if not isinstance(checkin, dict):
-        return {"checked_in": False, "date": "", "today": False}
-    day = _checkin_day(checkin.get("at") or checkin.get("checkin_at"), now)
-    checked = bool(checkin.get("checked_in"))
-    today = time.strftime("%Y-%m-%d", time.localtime(now or _now()))
-    return {"checked_in": checked, "date": day,
-            "today": checked and day == today}
+
+def _checkin_state(account, now):
+    """Only a non-future observation from the current server-local day counts."""
+    checkin = _checkin_cache(account)
+    observed = _checkin_observed_at(checkin)
+    checked = checkin.get("checked_in") is True
+    day = datetime.date.fromtimestamp(now)
+    today = (checked and observed is not None and observed <= now
+             and datetime.date.fromtimestamp(observed) == day)
+    last = _checkin_timestamp(checkin.get("last_checked_at"))
+    confirmed = [ts for ts in (last, observed if checked else None)
+                 if ts is not None and ts <= now]
+    return {"date": datetime.date.fromtimestamp(max(confirmed)).isoformat()
+                    if confirmed else "", "today": today}
+
+
+def update_checkin_cache(account, result, observed_at, persist=True):
+    """Merge an explicit status observation and retain the last confirmed check-in."""
+    checked = result.get("checked_in")
+    if not isinstance(checked, bool):
+        return
+    with getattr(account, "_lock", None) or contextlib.nullcontext():
+        previous = _checkin_cache(account)
+        previous_at = _checkin_observed_at(previous)
+        now = _now()
+        if previous_at is not None and observed_at < previous_at <= now:
+            return  # A slower request must not overwrite a newer observation.
+        last = _checkin_timestamp(previous.get("last_checked_at"))
+        if previous.get("checked_in") is True and previous_at is not None:
+            if previous_at <= now and (last is None or last > now or previous_at > last):
+                last = previous_at
+        if checked:
+            last = observed_at
+        elif last is not None and last > now:
+            last = None
+        extra = dict(getattr(account, "extra", {}) or {})
+        extra["checkin"] = {
+            "at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(observed_at)),
+            "observed_at": observed_at, "last_checked_at": last,
+            "checked_in": checked, "credits": result.get("credits"),
+            "earned_credit": result.get("earned_credit") or 0,
+        }
+        account.extra = extra
+        save = getattr(account, "save", None)
+        if persist and callable(save):
+            save()
 
 
 def normalize_epoch(value):
@@ -1007,6 +1054,8 @@ class Account(object):
         self.account = dict(profile)
 
         self.enabled = _truthy(data.get("enabled"), True)
+        self.checkin_when_disabled = _truthy(_first_present(
+            data, "checkin_when_disabled", "checkinWhenDisabled"))
         disabled = data.get("disabled_models", data.get("disabledModels"))
         self.disabled_models = [str(m) for m in (disabled or []) if str(m).strip()]
         try:
@@ -1063,6 +1112,7 @@ class Account(object):
             "user_region": self.user_region,
             "account": self.account,
             "enabled": bool(self.enabled),
+            "checkin_when_disabled": bool(self.checkin_when_disabled),
             "disabled_models": list(self.disabled_models),
             "weight": self.weight,
             "proxy": self.proxy_own,
@@ -1679,15 +1729,15 @@ class Account(object):
         remain = max(0, limit - consumed)
         if isinstance(remain, float):
             remain = round(remain, 2)
-        checkin = (getattr(account, "extra", {}) or {}).get("checkin") or {}
+        checkin = _checkin_cache(account)
         try:
             credits = int(checkin.get("credits") or 0)
         except (TypeError, ValueError):
             credits = 0
         return {
             "checkin": credits,
-            "checkin_at": checkin.get("at") or "",
-            "checked_in": bool(checkin.get("checked_in")),
+            "checkin_at": checkin.get("at") or checkin.get("checkin_at") or "",
+            "checked_in": checkin.get("checked_in") is True,
             "plan": str(pack.get("display_desc") or ""),
             "remain": remain,
             "limit": limit,
@@ -1720,7 +1770,7 @@ class Account(object):
         return "ok"
 
     def public(self, now=None):
-        now = now or _now()
+        now = _now() if now is None else now
         token_info = redact_token(self.token)
         refresh_info = redact_token(self.refresh_token)
         profile = self.account or {}
@@ -1737,6 +1787,7 @@ class Account(object):
             "proxyConfigured": bool(self.proxy),
             "proxySource": self.proxy_source,
             "enabled": bool(self.enabled),
+            "checkinWhenDisabled": bool(self.checkin_when_disabled),
             "status": self.status(now=now),
             "weight": self.weight,
             "disabledModels": list(self.disabled_models),
