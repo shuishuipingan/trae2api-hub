@@ -7327,17 +7327,51 @@ function teamBadge(a){
     + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21h18"/><path d="M5 21V7l7-4 7 4v14"/><path d="M9 21v-6h6v6"/></svg>'
     + '企业' + (a.orgLabel ? (" · " + esc(a.orgLabel)) : "") + '</span>';
 }
-// 今日是否已签到（服务端 public() 的 checkedInToday / lastCheckinDate）
-// 今日是否已签到（服务端 public() 的 checkedInToday / lastCheckinDate）
+// 今日是否已签到：以后端 public() 的 checkedInToday（服务端本地日期）为准。
+// 兼容旧后端：无服务端日期标记时，以浏览器本地日判断旧缓存。
+/* BEGIN-CHECKIN-CONTRACT */
+function localDayString(d){
+  d = d || new Date();
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0')
+    + '-' + String(d.getDate()).padStart(2, '0');
+}
+function checkinLegacyDate(value){
+  if(typeof value !== 'string' && typeof value !== 'number') return null;
+  const text = String(value).trim();
+  let stamp;
+  if(/^\d+(?:\.\d+)?$/.test(text)){
+    const epoch = Number(text);
+    stamp = new Date(epoch > 1e11 ? epoch : epoch * 1000);
+  }else{
+    const parts = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(Z|[+-]\d{2}:?\d{2})?)?$/i.exec(text);
+    if(!parts) return null;
+    const day = new Date(parts[1] + 'T00:00:00Z');
+    if(!Number.isFinite(day.getTime()) || day.toISOString().slice(0, 10) !== parts[1]) return null;
+    stamp = new Date(parts[1] + 'T' + (parts[2] || '00:00:00') + (parts[3] || ''));
+  }
+  return Number.isFinite(stamp.getTime()) ? stamp : null;
+}
+function checkinState(a, todayStr, now){
+  const credits = (a && a.credits) || {};
+  const raw = checkinLegacyDate(credits.checkin_at);
+  const date = a && a.lastCheckinDate || (raw ? localDayString(raw) : '');
+  if(a && typeof a.checkedInToday === 'boolean') return {done: a.checkedInToday, date: date};
+  now = now || new Date();
+  const observed = raw || checkinLegacyDate(a && a.lastCheckinDate);
+  return {done: credits.checked_in === true && !!observed && observed <= now
+                && localDayString(observed) === (todayStr || localDayString(now)), date: date};
+}
 function checkinBadge(a){
-  if(a && a.checkedInToday){
+  const state = checkinState(a);
+  if(state.done){
     return '<span class="ck-badge done" title="今日已签到'
-      + (a.lastCheckinDate ? ("（" + esc(a.lastCheckinDate) + "）") : "") + '">'
+      + (state.date ? ("（" + esc(state.date) + "）") : "") + '">'
       + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>'
       + '今日已签到</span>';
   }
   return '<span class="ck-badge pending" title="今日尚未签到"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>今日未签到</span>';
 }
+/* END-CHECKIN-CONTRACT */
 
 // 最近一次积分变化：正=进账（签到 +100），负=消耗
 function creditsDeltaChip(a){
@@ -7385,10 +7419,10 @@ function accountRow(a){
   const uidAttr = esc(String(a.uid || '').replace(/[^\w.@-]/g, ''));
   const nameAttr = esc(String(a.nickname || '').replace(/["'\\<>]/g, ''));
   const usage = USAGE_BY_ACCOUNT[a.uid] || {};
-  const _ckOff = (!a.enabled)
-    ? '<label class="ck-when-off" title="issue #102：禁用只表示不接推理流量，勾上后该账号仍参与每日签到/领福利">'
-      + '<input type="checkbox" ' + (a.checkinWhenDisabled ? 'checked' : '') +
-        ' onchange="setCheckinWhenDisabled(\'' + a.uid + '\', this.checked)">仍签到</label>'
+  const _ckOff = !a.enabled && a.realm === 'cn'
+    ? '<label class="ck-when-off" title="停用推理后仍参与每日签到">'
+      + '<input type="checkbox" ' + (a.checkinWhenDisabled ? 'checked' : '')
+      + ' data-account="' + esc(a.uidHash || a.uid) + '" onchange="setCheckinWhenDisabled(this)">仍签到</label>'
     : '';
   const state = !a.enabled ? '<span class="badge off">已停用</span>'
               : a.inCooldown ? '<span class="badge warn">冷却 ' + (a.cooldownFor||0) + 's</span>'
@@ -7505,13 +7539,22 @@ function setAccountSearch(v){
   _acctSearchTimer = setTimeout(renderAccounts, 160);
 }
 
-async function setCheckinWhenDisabled(uid, value){
+async function setCheckinWhenDisabled(input){
+  const uid = input.dataset.account;
+  const value = input.checked;
+  input.disabled = true;
   try{
-    const r = await postJSON("/accounts/checkin-when-disabled", {uid: uid, value: !!value});
-    if(!r.ok){ toast(r.msg || "设置失败", "bad"); renderAccounts(); return; }
-    if(r.accounts){ window.ACCOUNTS = r.accounts; renderAccounts(); }
+    const r = await postJSON("/accounts/checkin-when-disabled", {uid: uid, value: value});
+    if(!r.ok) throw new Error(r.msg || "设置失败");
+    const acc = (window.ACCOUNTS || []).find(a => (a.uidHash || a.uid) === uid);
+    if(acc) acc.checkinWhenDisabled = Boolean(r.checkinWhenDisabled ?? value);
+    if(r.accounts) window.ACCOUNTS = r.accounts;
+    renderAccounts();
     toast(value ? "该账号禁用期间仍会签到" : "该账号禁用期间不再签到", "ok");
-  }catch(e){ toast("设置失败: " + e.message, "bad"); }
+  }catch(e){
+    input.checked = !value;
+    toast("设置失败: " + e.message, "bad");
+  }finally{ input.disabled = false; }
 }
 
 // ---- 账号表排序（issue #111）：点表头升序 → 降序 → 默认（存 localStorage）----

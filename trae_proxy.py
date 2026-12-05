@@ -1614,15 +1614,15 @@ def account_credit_view(account):
     remain = max(0, limit - consumed)
     if isinstance(remain, float):
         remain = round(remain, 2)
-    checkin = (getattr(account, "extra", {}) or {}).get("checkin") or {}
+    checkin = trae_accounts._checkin_cache(account)
     try:
         checkin_credits = int(checkin.get("credits") or 0)
     except (TypeError, ValueError):
         checkin_credits = 0
     return {
         "checkin": checkin_credits,
-        "checkin_at": checkin.get("at") or "",
-        "checked_in": bool(checkin.get("checked_in")),
+        "checkin_at": checkin.get("at") or checkin.get("checkin_at") or "",
+        "checked_in": checkin.get("checked_in") is True,
         "plan": plan,
         "remain": remain,
         "limit": limit,
@@ -1661,18 +1661,11 @@ def account_fetch_credits(account):
             fn = getattr(client, "checkin_status", None)
             if callable(fn):
                 try:
+                    observed_at = time.time()
                     st = fn(account, realm="cn")
                     if isinstance(st, dict) and st.get("credits") is not None:
-                        extra = getattr(account, "extra", None)
-                        if not isinstance(extra, dict):
-                            extra = {}
-                            account.extra = extra
-                        extra["checkin"] = {
-                            "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                            "checked_in": bool(st.get("checked_in")),
-                            "credits": int(st.get("credits") or 0),
-                            "earned_credit": 0,
-                        }
+                        trae_accounts.update_checkin_cache(account, st, observed_at,
+                                                           persist=False)
                 except Exception as exc:
                     errors.append("checkin_status: %s" % str(exc)[:160])
     if isinstance(raw_usage, dict):
@@ -10955,12 +10948,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not target:
                     return self._json(200, {"ok": False,
                                             "msg": "未找到指定的账号"})
-                targets = [target]
+                targets = [target] if trae_tasks.checkin_enabled(target) else []
             else:
                 # 不再按区域过滤：签到能力运行时探测，接口不存在的账号会在
                 # 日志里给出明确原因（历史问题：国际版点签到完全没反应）。
-                targets = [a for a in POOL.accounts
-                           if a.enabled and a.access_token]
+                targets = [a for a in POOL.accounts if trae_tasks.checkin_enabled(a)]
             if not targets:
                 return self._json(200, {"ok": False, "msg": "未找到可用账号（账号已禁用或缺少凭证）"})
             res = trae_tasks.run_batch_checkin(targets, gap=1.0)
@@ -11029,9 +11021,10 @@ class Handler(BaseHTTPRequestHandler):
             for account in targets:
                 if account is None:
                     continue
-                if not account.enabled or not account.access_token:
-                    continue            # 跳过的账号不占用防风控等待
-                if last_at is not None:
+                if not trae_tasks.checkin_enabled(account):
+                    continue            # 跳过的账号不占用等待
+                checkin_supported = getattr(account, "realm", "cn") == "cn"
+                if checkin_supported and last_at is not None:
                     # 账号之间保持 >= CHECKIN_MIN_GAP（与 trae_tasks.py 声明的
                     # >=1.0s 一致）；try/finally 让失败路径同样计时间隔。
                     idle = CHECKIN_MIN_GAP - (time.time() - last_at)
@@ -11041,7 +11034,8 @@ class Handler(BaseHTTPRequestHandler):
                     res = trae_tasks.run_checkin(account, gap=CHECKIN_MIN_GAP,
                                                   only_daily=True)
                 finally:
-                    last_at = time.time()
+                    if checkin_supported:
+                        last_at = time.time()
                 results.append({
                     "uid": account.uid,
                     "nickname": account_label(account),
@@ -11747,11 +11741,13 @@ class Handler(BaseHTTPRequestHandler):
             body = self._payload_or_error()
             if body is None: return
             uid = str(body.get("uid") or "").strip()
-            val = bool(body.get("value"))
+            val = body.get("value")
+            if not isinstance(val, bool):
+                return self._error(400, "value must be a boolean", "invalid_request_error")
             acc = POOL.get(uid) if POOL else None
             if not acc: return self._error(404, "account not found")
             acc.checkin_when_disabled = val
-            if hasattr(acc, 'save'): acc.save(ACCOUNTS_DIR)
+            acc.save()
             return self._json(200, {"ok": True, "uid": uid, "checkinWhenDisabled": val})
         if path == "/credits/probe":
             return self._json(200, {"ok": True, "results": []})
