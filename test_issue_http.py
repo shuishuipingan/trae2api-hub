@@ -171,6 +171,10 @@ def main():
 
     if saved_open is not None:
         P.open_upstream = _no_network
+    saved_qoder = P.qoder_enabled
+    P.qoder_enabled = lambda: False
+    saved_remote_catalog = P._trae_client.fetch_remote_models
+    P._trae_client.fetch_remote_models = _no_network
 
     # ---- mock desktop 扫描 / 导入（绝不读真实凭证）----
     saved_scan = getattr(A, "scan_desktop_credentials", None)
@@ -348,7 +352,7 @@ def main():
         original_fetch = P.fetch_models
         P.fetch_models = lambda realm=None: list(fixture_models)
         try:
-            code, doc, _ = http.request("GET", "/v1/models?include_unavailable=1")
+            code, doc, _ = http.request("GET", "/v1/models", token=token)
         finally:
             P.fetch_models = original_fetch
         check("GET /v1/models -> 200", code == 200, code)
@@ -365,6 +369,55 @@ def main():
         check("entry.upstream_key 保留",
               entry.get("upstream_key") == "deepseek-v4.1-flash",
               entry.get("upstream_key"))
+
+        section("[6b] panel-only live catalog, explicit refresh and public isolation")
+        original_pick = pool.pick
+        fixture_account = {"realm": "cn", "uid": "catalog-fixture", "token": "not-real"}
+        live_calls = []
+        pool.pick = lambda realm=None: fixture_account if realm == "cn" else None
+
+        def live_fixture(account, realm):
+            live_calls.append((account, realm))
+            return [{"name": "kimi-k3", "display_name": "Catalog-only display label",
+                     "status": True, "selectable": False},
+                    {"name": "private-fixture-only", "status": True, "selectable": True}]
+
+        P._trae_client.fetch_remote_models = live_fixture
+        try:
+            for path in ("/models/available", "/v1/models?include_unavailable=1", "/models/discovery"):
+                code, doc, _ = http.request("GET", path)
+                check("panel session required for " + path, code == 401, code)
+            code, doc, _ = http.request("GET", "/models/available?realm=cn", token=token)
+            data = {row["upstream_key"]: row for row in doc.get("data", [])}
+            check("panel reads CN live diagnostics with stable ID",
+                  code == 200 and doc.get("catalog_source") == "dynamic"
+                  and data.get("kimi-k3", {}).get("id") == "Kimi-K3"
+                  and data.get("kimi-k3", {}).get("catalog_display_name") == "Catalog-only display label"
+                  and data.get("kimi-k3", {}).get("catalog_eligible") is False, code)
+            check("panel-only unknown model is non-callable",
+                  data.get("private-fixture-only", {}).get("catalog_only") is True
+                  and data.get("private-fixture-only", {}).get("available") is False)
+            code, doc, _ = http.request("GET", "/v1/models?realm=cn")
+            check("public catalog never inherits diagnostics",
+                  code == 200 and "private-fixture-only" not in json.dumps(doc)
+                  and "Catalog-only display label" not in json.dumps(doc)
+                  and len(live_calls) == 1, code)
+            code, doc, _ = http.request("GET", "/models/available?realm=intl", token=token)
+            check("INTL diagnostics cannot borrow the CN account",
+                  code == 200 and doc.get("catalog_source") == "snapshot:no-account"
+                  and all(row["realm"] == "intl" for row in doc.get("data", [])), code)
+            code, doc, _ = http.request("POST", "/models/discover", {"realm": "cn"}, token=token)
+            check("panel explicit refresh bypasses cache",
+                  code == 200 and live_calls == [(fixture_account, "cn")] * 2, code)
+            code, doc, _ = http.request("GET", "/models/discovery", token=token)
+            check("panel status shows refresh without persisting model names",
+                  code == 200 and doc["realms"]["cn"].get("at", 0) > 0
+                  and "private-fixture-only" not in json.dumps(doc)
+                  and not os.path.exists(os.path.join(use_dir, "model_discovery_cn.json")), code)
+        finally:
+            P._trae_client.fetch_remote_models = _no_network
+            pool.pick = original_pick
+            P.trae_catalog.reload()
 
         # ---------------------------------------------------------------
         section("[7] 真实 helper + Handler 整合（统一 dict 契约）")
@@ -504,12 +557,12 @@ def main():
                   and any(k.lower() == mid.lower()
                           for k in disk["model_context"]), list(disk)[:8])
 
-            original_fetch = P.fetch_models
-            P.fetch_models = lambda realm=None: [(mid, meta)]
+            original_diagnostics = P.fetch_model_diagnostics
+            P.fetch_model_diagnostics = lambda realm, refresh=False: ([(mid, meta)], "fixture")
             try:
-                code, doc, _ = http.request("GET", "/v1/models?include_unavailable=1")
+                code, doc, _ = http.request("GET", "/models/available", token=token)
             finally:
-                P.fetch_models = original_fetch
+                P.fetch_model_diagnostics = original_diagnostics
             entry = ((doc or {}).get("data") or [{}])[0]
             check("模型条目带 context_window_override",
                   entry.get("context_window_override") == upper,
@@ -542,9 +595,9 @@ def main():
         check("面板 GET /settings -> 200",
               code == 200 and isinstance(doc, dict), code)
 
-        original_fetch = P.fetch_models
-        P.fetch_models = lambda realm=None: [("http-fixture-model",
-                                              {"display_name": "HTTP-Fixture"})]
+        original_diagnostics = P.fetch_model_diagnostics
+        P.fetch_model_diagnostics = lambda realm, refresh=False: (
+            [("http-fixture-model", {"display_name": "HTTP-Fixture"})], "fixture")
         try:
             for ep in ("/models/available", "/admin/models"):
                 code, doc, _ = http.request("GET", ep, token=token)
@@ -553,7 +606,7 @@ def main():
                       isinstance(doc, dict) and isinstance(doc.get("data"), list),
                       doc)
         finally:
-            P.fetch_models = original_fetch
+            P.fetch_model_diagnostics = original_diagnostics
 
         # ---------------------------------------------------------------
         section("[9] Desktop 加密 fixture 穿过真实 helper + Handler")
@@ -680,6 +733,8 @@ def main():
             A.scan_desktop_credentials = saved_scan
         if saved_import is not None:
             A.import_desktop_credential = saved_import
+        P.qoder_enabled = saved_qoder
+        P._trae_client.fetch_remote_models = saved_remote_catalog
         P.POOL = saved["POOL"]
         for name in ("ACCOUNTS_DIR", "USAGE_DIR", "USAGE_LOG", "USAGE_SUMMARY",
                      "REALM_STATE_FILE"):

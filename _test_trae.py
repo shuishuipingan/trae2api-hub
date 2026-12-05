@@ -456,25 +456,24 @@ def test_protocol():
             def __exit__(self, *args):
                 return False
 
-            def read(self):
+            def read(self, size=-1):
                 return json.dumps(payload).encode("utf-8")
 
         seen = {}
-        old_open = getattr(client, "_open", None)
+        old_open = client._open_catalog
 
         def _fake_open(req, timeout, proxy=None):
             seen["url"] = getattr(req, "full_url", "")
             return _FakeModelResp()
 
         try:
-            client._open = _fake_open
-            rows = remote_models(data, "cn")
+            client._open_catalog = _fake_open
+            rows = remote_models(dict(data, realm="cn"), "cn")
         except Exception as exc:                  # noqa: BLE001
             rows = None
             check("实时模型目录可调用", False, exc)
         finally:
-            if old_open is not None:
-                client._open = old_open
+            client._open_catalog = old_open
         if rows is not None:
             url = seen.get("url") or ""
             check("实时模型目录走 /api/remote/v1/models",

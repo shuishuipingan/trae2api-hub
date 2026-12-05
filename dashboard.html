@@ -5976,7 +5976,7 @@ async function loadModels(){
   renderModelCatalogRealm(realm,hit?'显示缓存，正在刷新…':'正在加载模型…');
   const table=document.getElementById('modelsTable');if(table)table.setAttribute('aria-busy','true');
   try{
-    const r = await getJSON('/v1/models?include_unavailable=1&realm=' + encodeURIComponent(realm));
+    const r = await getJSON('/models/available?realm=' + encodeURIComponent(realm));
     if(request!==MODEL_CATALOG_REQUEST)return;
     MODELS_CACHE[realm] = Array.isArray(r.data) ? r.data : [];
     if(request===MODEL_CATALOG_REQUEST && getModelCatalogRealm()===realm){
@@ -6145,6 +6145,9 @@ function renderAvailableModels(){
     const subBits = [];
     if(m.upstream_key && m.upstream_key !== m.id){
       subBits.push('<span class="mono" style="font-size:10px">key: ' + esc(m.upstream_key) + '</span>');
+    }
+    if(m.catalog_display_name && m.catalog_display_name !== m.id){
+      subBits.push('<span style="font-size:10px">实时目录名称: ' + esc(m.catalog_display_name) + '</span>');
     }
     if(m.name_local){
       subBits.push('<span style="font-size:10px">官方别名: ' + esc(m.name_local) + '</span>');

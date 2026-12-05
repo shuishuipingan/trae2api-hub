@@ -2,9 +2,9 @@
 
 ### 修复
 
-- 模型目录改为优先读取官方实时接口 `GET /api/remote/v1/models?functions=chat_v3,builder_v3,builder`（当前客户端 `model_list_by_function` 数据面），不再以静态快照为主。CN / INTL 共用该路径，INTL 自动尝试 `core-normal.trae.ai` / `coresg-normal.trae.ai` 备选主机；失败仍回落本地快照。
-- 实时目录新增模型会带 `catalog_only` 标记：目录可见，但在推理通道接入前 `/v1/models` 明确标为不可用，避免客户端选中后收到 4023。实时目录不再返回的旧模型也标为不可用。
-- `/v1/models` 默认只返回当前可调用模型（隐藏 `available=false`）；`?include_unavailable=1` 返回完整目录，看板使用该模式继续展示 `catalog_only` 原因。
+- `/v1/models` 默认提供本区域的已知网关模型（快照与本地可用性），不读取上游账号目录、不改变推理路由。
+- 面板模型库读取同区域官方实时目录，仅供诊断：新增模型标为 `catalog_only`；分组遗漏不代表模型下线，畸形或空目录回退本区域快照。实时结果按账号凭据隔离且不落盘。
+- `?include_unavailable=1` 与 `/models/available` 需要面板会话。实时请求只使用该区域明确允许的 HTTPS 主机，不跟随重定向。
 
 ## [1.7.2] - 2026-11-23
 

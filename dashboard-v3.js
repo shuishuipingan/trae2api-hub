@@ -436,7 +436,7 @@
     const p=(state.discovery&&state.discovery.probe&&state.discovery.probe.realms&&state.discovery.probe.realms[realm()])||{};
     const when=d.at?new Date(d.at*1000).toLocaleString():'尚未发现';
     const age=d.age_seconds==null?'':(' · '+Math.max(0,Math.round(d.age_seconds/60))+' 分钟前');
-    el.innerHTML='自动发现：<b>'+(d.count||0)+'</b> 个动态可用 · 目录 <b>'+((window.MODELS_DATA||[]).length)+'</b> 个 · 来源 '+(d.source||'—')
+    el.innerHTML='快照：<b>'+(d.count||0)+'</b> 个 · 面板目录 <b>'+((window.MODELS_DATA||[]).length)+'</b> 个 · 刷新来源 '+esc(d.source||'—')
       + ' · '+when+age
       + ' · 探测 <b style="color:var(--accent2)">'+(p.ok||0)+'</b> / '+(p.total||0)
       + (d.added&&d.added.length?(' · 新增 '+d.added.slice(0,3).map(esc).join('、')+(d.added.length>3?(' 等 '+d.added.length+' 个'):'')):'')
@@ -448,13 +448,7 @@
     if(status) state.probe=status;
     renderDiscoveryLine();
     if(status && status.job && status.job.state==='running') pollProbe();
-    // 自动发现：CN 动态目录超过 30 分钟就后台刷新一次（INTL 没有动态接口，不刷）
-    const d=disc&&disc.realms&&disc.realms[realm()];
-    if(realm()==='cn' && (!d || d.age_seconds==null || d.age_seconds>1800)
-       && !state.discovering && Date.now() - (state.lastDiscoverAt||0) > 600000){
-      state.lastDiscoverAt = Date.now();
-      discoverModels(true);
-    }
+    // The model table already fetches the selected realm; only explicit refresh bypasses TTL.
   }
   async function discoverModels(silent, btn){
     if(state.discovering) return;
