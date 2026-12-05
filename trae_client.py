@@ -52,7 +52,8 @@ import trae_fingerprint
 __all__ = [
     "REALMS", "UpstreamError", "auth_headers", "build_chat_body", "open_chat",
     "iter_events", "collect", "chat_once", "refresh_account", "ensure_token",
-    "is_expired", "fetch_model_list", "fetch_usage", "fetch_entitlement", "checkin_status", "claim_checkin",
+    "is_expired", "fetch_model_list", "fetch_remote_models", "fetch_usage",
+    "fetch_entitlement", "checkin_status", "claim_checkin",
     "import_desktop_accounts", "appdata_dir", "user_home",
     "desktop_storage_candidates", "desktop_storage_paths",
     "temp_token_candidates", "decrypt_icube_blob", "decode_auth_blob",
@@ -120,6 +121,7 @@ REALMS = {
 
 PATH_CHAT = "/api/ide/v1/llm_raw_chat"
 PATH_MODEL_LIST = "/api/ide/v1/model_list"
+PATH_REMOTE_MODELS = "/api/remote/v1/models"
 PATH_SESSION_USAGE = "/api/v1/commercial/get_session_usage"
 PATH_ACTIVITY = "/api/v1/commercial/get_user_activity"
 PATH_EXCHANGE_TOKEN = "/cloudide/api/v3/trae/oauth/ExchangeToken"
@@ -146,6 +148,9 @@ ERROR_HINTS = {
 }
 
 DEFAULT_TIMEOUT = 300
+
+#: 官方目录接口按 function 分组返回；这里默认取 chat 面三组（与快照口径一致）。
+REMOTE_MODEL_FUNCTIONS = ("chat_v3", "builder_v3", "builder")
 
 
 # ---------------------------------------------------------------------------
@@ -1277,6 +1282,121 @@ def fetch_model_list(account, realm=None, type="chat"):
     elif isinstance(payload, list):
         models = payload
     return [m for m in models if isinstance(m, dict)]
+
+
+def _model_functions(functions=None):
+    """把 functions 参数归一成非空字符串列表（去重保序）。"""
+    if functions is None:
+        return list(REMOTE_MODEL_FUNCTIONS)
+    if isinstance(functions, str):
+        raw = [part.strip() for part in functions.split(",")]
+    elif isinstance(functions, (list, tuple, set)):
+        raw = [str(part).strip() for part in functions]
+    else:
+        raise UpstreamError("param", "functions 必须是字符串或列表", 400)
+    out = []
+    for item in raw:
+        if item and item not in out:
+            out.append(item)
+    return out or list(REMOTE_MODEL_FUNCTIONS)
+
+
+class _CatalogNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # Never send the authenticated request to a Location target.
+
+
+def _open_catalog(req, timeout, proxy=None):
+    proxies = {"http": proxy, "https": proxy} if proxy else _proxy_map()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies),
+                                         _CatalogNoRedirect())
+    return opener.open(req, timeout=timeout)
+
+
+# Catalog authentication is confined to exact HTTPS origins, not account overrides.
+_REMOTE_CATALOG_ORIGINS = {
+    "cn": ("https://trae-api-cn.mchost.guru",),
+    "intl": ("https://core-normal.traeapi.us", "https://core-normal.trae.ai",
+             "https://coresg-normal.trae.ai"),
+}
+_CATALOG_BODY_LIMIT = 2 * 1024 * 1024
+
+
+def _parse_remote_models(raw, funcs):
+    try:
+        if len(raw) > _CATALOG_BODY_LIMIT:
+            raise ValueError("catalog body too large")
+        doc = json.loads(raw)
+        if not isinstance(doc, dict) or doc.get("code") not in (0, None):
+            raise ValueError("invalid response envelope")
+        groups = doc["data"]["list"]
+        if not isinstance(groups, list):
+            raise ValueError("invalid group list")
+        by_function = {}
+        for group in groups:
+            function, models = group["function"], group["models"]
+            if function not in funcs or function in by_function or not isinstance(models, list):
+                raise ValueError("invalid catalog group")
+            by_function[function] = models
+        merged = {}
+        for function in funcs:  # Requested priority, regardless of server order.
+            for model in by_function.get(function, []):
+                name = model["name"]
+                if not isinstance(name, str) or not name.strip():
+                    raise ValueError("invalid catalog model name")
+                name = name.strip()
+                if name not in merged:
+                    merged[name] = dict(model, name=name, functions=[],
+                                        chat_function=function)
+                if function not in merged[name]["functions"]:
+                    merged[name]["functions"].append(function)
+        if merged:
+            return list(merged.values())
+        raise ValueError("empty catalog")
+    except (KeyError, TypeError, ValueError) as exc:
+        # Upstream may echo credentials or account metadata in error bodies.
+        raise UpstreamError("bad_catalog", "invalid or empty model catalog", None) from exc
+
+
+def fetch_remote_models(account, realm=None, functions=None, timeout=15):
+    """Fetch the account's advisory UI catalog, without redirects or host overrides."""
+    account = _as_mapping(account)
+    account_realm = realm_of(account)
+    realm = normalize_realm(realm) if realm is not None else account_realm
+    if realm != account_realm:
+        raise UpstreamError("catalog_realm", "account catalog realm mismatch", None)
+    funcs = _model_functions(functions)
+    query = urllib.parse.urlencode({"functions": ",".join(funcs)})
+    proxy = account.get("proxy") or account.get("egress") or None
+    headers = auth_headers(account, realm)
+    last = None
+    deadline = time.monotonic() + timeout
+    for origin in _REMOTE_CATALOG_ORIGINS[realm]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        req = urllib.request.Request(origin + PATH_REMOTE_MODELS + "?" + query,
+                                     headers=headers, method="GET")
+        try:
+            with _open_catalog(req, min(remaining, 5), proxy=proxy) as resp:
+                status = getattr(resp, "status", 200)
+                if status != 200:
+                    raise UpstreamError("catalog_http", "unexpected catalog status", status)
+                raw = resp.read(_CATALOG_BODY_LIMIT + 1)
+            return _parse_remote_models(raw, funcs)
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            exc.close()
+            if status not in (404, 405):
+                raise UpstreamError("catalog_http", "catalog request rejected", status) from None
+            last = UpstreamError("catalog_http", "catalog route not found", status)
+        except UpstreamError as exc:
+            if exc.code != "bad_catalog":
+                raise
+            last = exc
+        except OSError:
+            last = UpstreamError("catalog_connection", "catalog connection failed", None)
+    raise last or UpstreamError("catalog_connection", "no catalog route", None)
 
 
 def fetch_usage(account, realm=None, timeout=45):

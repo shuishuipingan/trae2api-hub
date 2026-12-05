@@ -5976,7 +5976,7 @@ async function loadModels(){
   renderModelCatalogRealm(realm,hit?'显示缓存，正在刷新…':'正在加载模型…');
   const table=document.getElementById('modelsTable');if(table)table.setAttribute('aria-busy','true');
   try{
-    const r = await getJSON('/v1/models?realm=' + encodeURIComponent(realm));
+    const r = await getJSON('/models/available?realm=' + encodeURIComponent(realm));
     if(request!==MODEL_CATALOG_REQUEST)return;
     MODELS_CACHE[realm] = Array.isArray(r.data) ? r.data : [];
     if(request===MODEL_CATALOG_REQUEST && getModelCatalogRealm()===realm){
@@ -6000,7 +6000,7 @@ function renderAvailableModels(){
   if(!tb) return;
   const countEm = document.getElementById('availModelCount');
   if(countEm){
-    const openN = MODELS_DATA.filter(m => m.enabled !== false).length;
+    const openN = MODELS_DATA.filter(m => m.enabled !== false && m.available !== false).length;
     countEm.textContent = '(共 ' + MODELS_DATA.length + ' 个 · 开放 ' + openN + ' 个)';
   }
   if(!MODELS_DATA.length){
@@ -6134,8 +6134,10 @@ function renderAvailableModels(){
         + '">仅' + (excl === 'intl' ? '国际版' : '国内版') + '</span>'
       : '';
     const idLines = ['<div><b>' + esc(m.id) + '</b>' + exclBadge + '</div>'];
-    if(m.enabled === false){
-      const reason = m.disabled_reason || '需要升级或购买千问官方套餐开放';
+    const enabledOff = m.enabled === false;
+    const reason = m.disabled_reason
+      || (enabledOff ? '需要升级或购买千问官方套餐开放' : '');
+    if(reason && (enabledOff || m.catalog_only || m.available === false)){
       idLines.push('<div style="margin-top:3px"><span class="badge warn" title="' + esc(reason)
         + (m.disabled_message_key ? ' (官方 key: ' + esc(m.disabled_message_key) + ')' : '') + '">'
         + esc(reason) + '</span></div>');
@@ -6143,6 +6145,9 @@ function renderAvailableModels(){
     const subBits = [];
     if(m.upstream_key && m.upstream_key !== m.id){
       subBits.push('<span class="mono" style="font-size:10px">key: ' + esc(m.upstream_key) + '</span>');
+    }
+    if(m.catalog_display_name && m.catalog_display_name !== m.id){
+      subBits.push('<span style="font-size:10px">实时目录名称: ' + esc(m.catalog_display_name) + '</span>');
     }
     if(m.name_local){
       subBits.push('<span style="font-size:10px">官方别名: ' + esc(m.name_local) + '</span>');

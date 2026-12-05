@@ -39,16 +39,15 @@ code_review_summary / refactor / solo_agent。
     model_entry(model, realm=None)      OpenAI /v1/models 单条
     catalog_payload(realm)             {"object":"list","data":[...]}
     resolve_upstream_key(model, realm)  客户端名 -> 上游 model_name
-    available_models(realm, ...)        CN 动态 model_list 优先，失败回落快照
+    available_models(realm, ...)        账号诊断：官方实时目录，失败回落同区快照
     realm_exclusive_models(realm)       该区独占 key（另一区没有）
     key_realm_span(key) / model_realm(key)
     auto_realm_for_model(model, cur)    只在能明确判定时给区域（判不准就 None）
     snapshot_source(realm) / snapshot_report()
-    set_account_provider(fn)            网关注入"按区取账号"回调（启用 CN 动态）
+    set_account_provider(fn)            可选的按区选取诊断账号回调
 
 命名解析（resolve_upstream_key）——**精确优先，绝不"就近猜"**：
     1) raw 与社会上游真名完全相等（大小写敏感）          -> 原样返回
-    2) 动态 model_list 登记的上游实名（大小写不敏感）      -> 返回实名
     3) 快照 name / display_name / 别名完全相等（大小写不敏感）
     4) 去掉 " (显示名)" 尾巴、"vendor/" 前缀后重做 1~3
     5) 整名规范化（slug / 去标点 compact / 语义 token 集合）完全相等
@@ -60,12 +59,8 @@ code_review_summary / refactor / solo_agent。
 
 可用性（available）
 -------------------
-available_models(realm) 返回的是**可用集视角**：
-    · 动态 model_list 成功（source="dynamic"）：能调用的 key available=True；
-      快照里多出来的模型仍然列出，但 available=False（展示用，别当能用）；
-    · 拉取失败（source="snapshot:<原因>"）：没有实时信息，快照条目一律
-      available=True（尽力而为），调用方按 source 自行判断可信度。
-catalog_payload(realm, live=True) 就是这条口径的 /v1/models body。
+实时目录用于账号诊断，不改变默认列表、推理别名或自动换区。
+遗漏模型保留快照状态；明确禁用仅影响该次账号诊断，未知模型仅供展示。
 
 区域独占判定
 ------------
@@ -83,6 +78,8 @@ raw 数据里两区几乎不重叠（只有 minimax-m3 这类同名 key 双区�
 
 from __future__ import annotations
 
+from copy import deepcopy
+import hashlib
 import json
 import os
 import re
@@ -121,10 +118,8 @@ _SNAPSHOT_CACHE = {}        # realm -> {"path","mtime","size","data"}
 _INDEX_CACHE = {}           # realm -> _Index
 _LOCK = threading.RLock()
 
-_AVAIL_CACHE = {}           # "realm|account" -> {"ts","models","source","merge"}
-_AVAIL_LAST = {}            # realm -> 最近一次用的 cache key
-_AVAIL_LAST_SOURCE = {}     # realm -> 最近一次来源（注入 fetcher 时也记录）
-_DYNAMIC_TTL = 600          # 动态 model_list 的默认缓存秒数
+_AVAIL_CACHE = {}           # (realm, credential fingerprint, merge) -> result
+_DYNAMIC_TTL = 600          # 账号诊断缓存默认秒数
 
 _account_provider = None    # 网关注入：realm -> account dict（可为 None）
 
@@ -451,24 +446,6 @@ class _Index(object):
 
         low = name.lower()
 
-        # 上游"此刻可用"的真名优先于任何模糊匹配：
-        # 上游 model_list 说它叫 deepseek-V3，就别把它猜成快照里的 deepseek-V3.1。
-        live = _LIVE_NAMES.get(self.realm) or ()
-        if name in live:
-            return name
-        for live_name in live:
-            if live_name.lower() == low:
-                return live_name
-        aliases = _LIVE_ALIASES.get(self.realm) or {}
-        if low in aliases:
-            return aliases[low]
-        slug_hit = aliases.get("slug:" + name_slug(name))
-        if slug_hit:
-            return slug_hit
-        compact_hit = aliases.get("compact:" + name_compact(name))
-        if compact_hit:
-            return compact_hit
-
         if low in self.by_lower:
             return self.by_lower[low]
 
@@ -542,7 +519,7 @@ def model_entry(model, realm=None, id_style="display"):
         entry = _entry_by_key(realm_hint, key) if realm_hint else None
         if entry is None:
             for candidate in (("cn", "intl") if realm_hint is None else (realm_hint,)):
-                entry = _entry_by_key(candidate, key) or live_entry(candidate, key)
+                entry = _entry_by_key(candidate, key)
                 if entry is not None:
                     realm_hint = candidate
                     break
@@ -570,12 +547,6 @@ def model_entry(model, realm=None, id_style="display"):
     snap = load_snapshot(owner_realm)
     created = snap.get("generated_at")
     available = entry.get("available")
-    if available is None:
-        # 没有 available 标记时：该区已经拉过动态清单就按清单判断，
-        # 没拉过就是"未知"（None），不假装能用也不假装不能用。
-        names = _LIVE_NAMES.get(owner_realm) or set()
-        if names:
-            available = key in names
     return {
         "id": model_id,
         "object": "model",
@@ -616,15 +587,16 @@ def catalog_payload(realm, id_style="display", live=False, account=None,
       account / fetcher / refresh 透传给 available_models。
     """
     realm = normalize_realm(realm)
-    entries = (available_models(realm, account=account, fetcher=fetcher,
-                                refresh=refresh)
-               if live else models_for_realm(realm))
+    if live:
+        entries, source = available_models(realm, account=account, fetcher=fetcher,
+                                           refresh=refresh, with_source=True)
+    else:
+        entries, source = models_for_realm(realm), snapshot_source(realm)
     data = [model_entry(m, realm=realm, id_style=id_style) for m in entries]
     return {"object": "list", "data": data, "realm": realm,
             "count": len(data),
             "available_count": sum(1 for e in data if e.get("available") is True),
-            "catalog_source": available_source(realm) if live
-            else snapshot_source(realm)}
+            "catalog_source": source}
 
 
 # ---------------------------------------------------------------------------
@@ -654,7 +626,7 @@ def aliases_for(key, realm=None):
     """该模型可被接受的全部写法（真名 / 显示名 / 规范化名）。"""
     realm = normalize_realm(realm) if realm else None
     entry = _entry_by_key(realm, key) if realm else None
-    if entry is None:
+    if realm is None:
         for candidate in REALMS:
             entry = _entry_by_key(candidate, key)
             if entry is not None:
@@ -663,14 +635,12 @@ def aliases_for(key, realm=None):
 
 
 def known_client_names(realm=None):
-    """该区所有可被接受的写法（key / 显示名 / 别名 + 动态实名）。"""
+    """该区所有可被接受的写法（快照 key / 显示名 / 别名）。"""
     names = set()
     for entry in (models_for_realm(realm) if realm else
                   all_models("cn") + all_models("intl")):
         names.add(entry.get("upstream_key") or entry.get("key"))
         names.update(entry.get("aliases") or ())
-    for candidate in (("cn", "intl") if realm is None else (normalize_realm(realm),)):
-        names.update(_LIVE_NAMES.get(candidate) or ())
     names.discard(None)
     return names
 
@@ -778,25 +748,10 @@ def set_account_provider(fn):
 
 
 def _default_fetcher(realm, account=None):
-    """默认取数：trae_client.fetch_model_list（协议层，零依赖 urllib）。"""
-    try:
-        import trae_client
-    except Exception as exc:                              # noqa: BLE001
-        raise DynamicUnavailable("trae_client 不可用(%s)"
-                                 % exc.__class__.__name__)
-    fetch = getattr(trae_client, "fetch_model_list", None)
-    if fetch is None:
-        raise DynamicUnavailable("trae_client.fetch_model_list 未实现")
-    if account is None and _account_provider is not None:
-        try:
-            account = _account_provider(realm)
-        except Exception:                                 # noqa: BLE001
-            account = None
-    try:
-        payload = fetch(account, realm)
-    except TypeError:
-        payload = fetch(account)
-    return _coerce_model_list(payload)
+    if account is None:
+        raise DynamicUnavailable("no-account")
+    import trae_client
+    return trae_client.fetch_remote_models(account, realm)
 
 
 def _coerce_model_list(payload):
@@ -817,216 +772,187 @@ def _coerce_model_list(payload):
 coerce_model_list = _coerce_model_list
 
 
+def _normalize_live_raw(raw):
+    """Select typed diagnostic fields; never retain account/transport configuration."""
+    key = raw.get("name")
+    if not isinstance(key, str) or not key.strip() or len(key) > 160:
+        raise DynamicUnavailable("invalid-model")
+    key = key.strip()
+    row = {"name": key}
+    for field in ("display_name", "model_type"):
+        value = raw.get(field)
+        if isinstance(value, str) and value.strip() and len(value) <= 256:
+            row[field] = value.strip()
+    for field in ("is_default", "is_new", "is_beta", "status", "selectable", "multimodal"):
+        if type(raw.get(field)) is bool:
+            row[field] = raw[field]
+    for field in ("max_tokens",):
+        if type(raw.get(field)) is int and raw[field] > 0:
+            row[field] = raw[field]
+
+    def positive(value):
+        return value if type(value) is int and value > 0 else None
+
+    sizes = raw.get("context_window_size")
+    sizes = sizes if isinstance(sizes, dict) else {}
+    tokens = raw.get("context_window_tokens")
+    tokens = tokens if isinstance(tokens, dict) else {}
+    maxima = sizes.get("max")
+    if not isinstance(maxima, list):
+        maxima = [maxima]
+    default = positive(sizes.get("default")) or positive(tokens.get("dev"))
+    maximum = max((positive(v) or 0 for v in maxima), default=0) or positive(tokens.get("max"))
+    if default is not None:
+        row["context_window"] = default
+    if maximum is not None:
+        row["context_window_max"] = maximum
+
+    features = raw.get("features")
+    if isinstance(features, str):
+        try:
+            features = json.loads(features)
+        except ValueError:
+            features = None
+    features = features if isinstance(features, dict) else {}
+    multimodal = features.get("multimodal")
+    if ("multimodal" not in row and isinstance(multimodal, dict)
+            and type(multimodal.get("enable")) is bool):
+        row["multimodal"] = multimodal["enable"]
+    reasoning = features.get("reasoning")
+    rec = raw.get("reasoning_effort_config")
+    rec = rec if isinstance(rec, dict) else {}
+    thinking = {}
+    if type(rec.get("support_thinking")) is bool:
+        thinking["supported"] = rec["support_thinking"]
+    elif isinstance(reasoning, dict) and type(reasoning.get("enable")) is bool:
+        thinking["supported"] = reasoning["enable"]
+    options = rec.get("options")
+    if isinstance(options, list) and all(isinstance(v, str) and 0 < len(v) <= 40 for v in options):
+        thinking["options"] = options
+    if isinstance(rec.get("default_level"), str) and len(rec["default_level"]) <= 40:
+        thinking["default_level"] = rec["default_level"]
+    if thinking:
+        row["thinking"] = thinking
+    consumption = features.get("consumption_rate")
+    data = consumption.get("data") if isinstance(consumption, dict) else None
+    rate = data.get("rate") if isinstance(data, dict) else None
+    if type(rate) in (int, float) and 0 <= rate < float("inf"):
+        row["consumption_rate"] = rate
+
+    groups = raw.get("functions")
+    groups = groups if isinstance(groups, list) else []
+    groups = [g for g in CHAT_GROUPS_PRIORITY if g in groups
+              or g in (raw.get("chat_function"), raw.get("function"))]
+    row["groups"] = groups
+    return row
+
+
 def _merge_dynamic(realm, items, source_tag):
-    """动态条目整形：**上游 name 原样作 key**，快照只补元数据。
-
-    这里绝不对动态 name 做解析：上游说它叫 deepseek-V3，那就是 deepseek-V3；
-    把它"归一"成快照里的 deepseek-V3.1 会让聊天请求直接 4023。
-    """
-    index = _index(realm)
-    merged = []
+    """Join advisory UI metadata to this realm's chat snapshot, never inference state."""
+    known = {m["upstream_key"]: m for m in models_for_realm(realm)}
+    merged = {}
     for raw in items:
-        key = str(raw.get("name") or "").strip()
-        if not key:
+        row = _normalize_live_raw(raw)
+        key = row.pop("name")
+        if key in merged:
             continue
-        base = index.by_key.get(key)
-        if base is not None:
-            entry = dict(base)
-            entry["groups"] = list(base.get("groups") or ())
-            entry["aliases"] = list(base.get("aliases") or ())
-            entry["thinking"] = dict(base.get("thinking") or {})
-        else:
-            entry = {"upstream_key": key, "key": key, "name": key,
-                     "display_name": str(raw.get("display_name") or key),
-                     "aliases": [key], "groups": [], "chat": True,
-                     "realm": realm, "price": None, "consumption_rate": None,
-                     "thinking": {"supported": None, "options": [],
-                                  "default_level": None},
-                     "context_window": None, "context_window_max": None,
-                     "max_tokens": None, "is_new": None, "is_beta": None,
-                     "model_type": None, "multimodal": None,
-                     "is_default": None, "status": None}
-        for field in ("display_name", "model_type", "multimodal", "is_default",
-                      "status", "is_new", "selectable", "max_tokens",
-                      "context_window_size", "context_window_tokens"):
-            if raw.get(field) is not None:
-                entry[field] = raw[field]
-        entry["chat"] = True
-        entry["realm"] = realm
-        entry["dynamic"] = True
-        entry["dynamic_source"] = source_tag
-        if raw.get("status") is not None:
-            entry["enabled"] = (bool(raw.get("status"))
-                                and raw.get("selectable") is not False)
-        entry["aliases"] = _aliases_for(key, entry.get("display_name"))
-        merged.append(entry)
-    return merged
+        base = known.get(key)
+        entry = deepcopy(base) if base is not None else {
+            "upstream_key": key, "key": key, "name": key, "display_name": key,
+            "aliases": [key], "price": None,
+        }
+        groups = list(dict.fromkeys([*(entry.get("groups") or []), *row.pop("groups")]))
+        thinking = row.pop("thinking", {})
+        if thinking:
+            entry["thinking"] = {**(entry.get("thinking") or {}), **thinking}
+        # No arbitrary live display name becomes a resolvable inference alias.
+        if "display_name" in row:
+            entry["catalog_display_name"] = row.pop("display_name")
+        entry.update(row, groups=groups, realm=realm, dynamic=True, dynamic_source=source_tag,
+                     chat=True, transport_known=(base is not None), catalog_only=(base is None))
+        eligible = not (row.get("status") is False or row.get("selectable") is False)
+        entry["catalog_eligible"] = eligible if not eligible or (
+            row.get("status") is True and row.get("selectable") is True) else None
+        entry["available"] = (base is not None and eligible
+                              and entry.get("enabled") is not False
+                              and entry.get("status") is not False
+                              and entry.get("selectable") is not False)
+        merged[key] = entry
+    return list(merged.values())
 
 
-def _snapshot_copy(realm, available=True):
-    """快照副本：没有动态信息时，快照条目就是"可用集"（尽力而为）。"""
-    models = [dict(m) for m in models_for_realm(realm)]
-    for m in models:
-        m["dynamic"] = False
-        m["available"] = available
-    return models
+def _snapshot_copy(realm):
+    return [dict(deepcopy(base), available=(base.get("enabled") is not False
+                 and base.get("status") is not False and base.get("selectable") is not False),
+                 dynamic=False) for base in models_for_realm(realm)]
 
 
-# --- 动态可用名登记（解析与 model_entry 都要认"上游此刻的真名"）------------
-
-_LIVE_NAMES = {"cn": set(), "intl": set()}
-_LIVE_ENTRIES = {"cn": {}, "intl": {}}
-_LIVE_ALIASES = {"cn": {}, "intl": {}}
-
-
-def live_names(realm):
-    """该区最近一次动态 model_list 的上游可用名（未拉取过返回空集）。"""
-    return set(_LIVE_NAMES.get(normalize_realm(realm)) or ())
-
-
-def live_entry(realm, key):
-    """该区动态清单里该上游名的条目（没有返回 None）。"""
-    return (_LIVE_ENTRIES.get(normalize_realm(realm)) or {}).get(key)
-
-
-def note_live_models(realm, entries):
-    """登记一次动态清单结果（供 resolve_upstream_key / model_entry 使用）。"""
-    realm = normalize_realm(realm)
-    names, table, aliases = set(), {}, {}
-    for entry in entries or ():
-        key = str(entry.get("upstream_key") or "")
-        if not key:
-            continue
-        names.add(key)
-        entry = dict(entry)
-        entry["available"] = True        # 动态清单里的就是"能用"
-        entry["dynamic"] = True
-        table[key] = entry
-        for raw in ([key, entry.get("display_name"), entry.get("name")]
-                    + list(entry.get("aliases") or ())):
-            if not raw:
-                continue
-            text = str(raw).strip()
-            if not text:
-                continue
-            aliases[text.lower()] = key
-            slug = name_slug(text)
-            if slug:
-                aliases["slug:" + slug] = key
-            compact = name_compact(text)
-            if compact:
-                aliases["compact:" + compact] = key
-    if names:
-        _LIVE_NAMES[realm] = names
-        _LIVE_ENTRIES[realm] = table
-        _LIVE_ALIASES[realm] = aliases
-    return _LIVE_NAMES[realm]
-
-
-def _account_key(account):
-    """缓存键里的账号标识（只取 uid，绝不拼 token）。"""
-    if isinstance(account, dict):
-        for field in ("userId", "uid", "user_id", "email"):
-            value = account.get(field)
-            if value:
-                return str(value)
-    return ""
+def _account_key(account, realm):
+    """Cache only when an account and credential can be identified; no raw token in keys."""
+    if account is None:
+        return None
+    import trae_client
+    data = trae_client._as_mapping(account)
+    if trae_client.realm_of(data) != realm:
+        raise DynamicUnavailable("account-realm-mismatch")
+    token = trae_client._token(data)
+    if not token:
+        return None
+    identity = json.dumps([trae_client._uid(data), token, data.get("device_id"),
+                           data.get("machine_id"), data.get("proxy") or data.get("egress")],
+                          default=str)
+    return hashlib.sha256(identity.encode("utf-8")).digest()
 
 
 def available_models(realm, account=None, fetcher=None, refresh=False,
                      ttl=None, merge=True, with_source=False):
-    """该区"当前可用"模型条目。
+    """Return one account's diagnostic catalog, or the same realm's snapshot."""
+    from time import monotonic
 
-    国内版优先上游 POST /api/ide/v1/model_list（body {"type":"chat"}）：
-    那是账号**此刻真正能调用**的清单，字段优先于快照；拉取失败（模块缺失 /
-    无账号 / 上游拒绝）回落本地快照。国际版该接口 403 no schema found
-    （PROTOCOL §8），直接走快照。
-
-    口径（merge=True，默认）——**动态清单才是"可用集"，快照只做展示/回退**：
-      · 动态里有的 key      -> available=True，字段用动态值覆盖（快照补上下文）；
-      · 动态里没有的快照条目 -> 保留展示，available=False（明确"不可用"）；
-      · 动态里快照没有的 key -> 追加，available=True，缺的字段就是 None（不猜）。
-    merge=False 时只返回动态清单（上游此刻能调用的全部）。
-    source：成功 = "dynamic"；失败 = "snapshot:<原因>"。
-
-    返回 list[entry]；with_source=True 时返回 (list, source)。
-    """
     realm = normalize_realm(realm)
+    if account is None and _account_provider is not None and fetcher is None:
+        try:
+            account = _account_provider(realm)
+        except Exception:
+            pass
     ttl = _DYNAMIC_TTL if ttl is None else ttl
-    import time as _time
-    now = _time.time()
-    cache_key = "%s|%s" % (realm, _account_key(account))
-    cached = _AVAIL_CACHE.get(cache_key)
-    if (not refresh and fetcher is None and cached
-            and now - cached["ts"] < ttl and cached.get("merge") == merge):
-        return (cached["models"], cached["source"]) if with_source else cached["models"]
-
-    fetch = fetcher or _default_fetcher
+    now = monotonic()
+    cache_key = None
     try:
-        items = _coerce_model_list(fetch(realm, account))
-        if not items:
-            raise DynamicUnavailable("上游返回空清单")
-        live = _merge_dynamic(realm, items, "model_list")
-        note_live_models(realm, live)
-        models = _surface_models(realm, live) if merge else [
-            dict(m, available=True) for m in live]
+        if fetcher is None:
+            fingerprint = _account_key(account, realm)
+            if fingerprint is not None:
+                cache_key = (realm, fingerprint, merge)
+                with _LOCK:
+                    cached = _AVAIL_CACHE.get(cache_key)
+                    if not refresh and cached and now - cached[0] < ttl:
+                        models, source = deepcopy(cached[1]), cached[2]
+                        return (models, source) if with_source else models
+        items = (fetcher or _default_fetcher)(realm, account)
+        if not isinstance(items, list):
+            items = _coerce_model_list(items)
+        if not items or any(not isinstance(row, dict) for row in items):
+            raise DynamicUnavailable("invalid-list")
+        live = _merge_dynamic(realm, items, "remote_models")
+        if merge:
+            remaining = {m["upstream_key"]: m for m in live}
+            models = [remaining.pop(base["upstream_key"], base) for base in _snapshot_copy(realm)]
+            models.extend(remaining.values())
+        else:
+            models = live
         source = "dynamic"
-    except DynamicUnavailable as exc:
-        note_live_models(realm, ())
+    except Exception:
         models = _snapshot_copy(realm)
-        source = "snapshot:%s" % exc
-    except Exception as exc:                              # noqa: BLE001
-        note_live_models(realm, ())
-        models = _snapshot_copy(realm)
-        source = "snapshot:error:%s" % exc.__class__.__name__
-
-    if fetcher is None:
-        _AVAIL_CACHE[cache_key] = {"ts": now, "models": models, "source": source,
-                                   "merge": merge}
-    _AVAIL_LAST[realm] = cache_key
-    _AVAIL_LAST_SOURCE[realm] = source
+        source = "snapshot:unavailable"
+    if cache_key is not None and source == "dynamic":
+        with _LOCK:
+            if len(_AVAIL_CACHE) >= 128:
+                _AVAIL_CACHE.pop(next(iter(_AVAIL_CACHE)))
+            _AVAIL_CACHE[cache_key] = (now, deepcopy(models), source)
+    elif cache_key is not None:
+        with _LOCK:
+            _AVAIL_CACHE.pop(cache_key, None)
     return (models, source) if with_source else models
-
-
-def _surface_models(realm, live_entries):
-    """把"上游可用集"铺开给 /v1/models：快照条目全留，但标 available。
-
-    · 动态里有的 key       -> 字段用动态值覆盖（display_name/status/... 上游此刻为准）
-    · 动态里没有的快照条目 -> 保留展示，available=False（不可用，但别让用户以为它消失了）
-    · 动态里快照没有的 key -> 追加，available=True，缺的字段就是 None（不猜）
-    """
-    live = {str(m.get("upstream_key")): m for m in live_entries}
-    out = []
-    for base in models_for_realm(realm):
-        entry = dict(base)
-        found = live.pop(entry.get("upstream_key"), None)
-        entry["available"] = found is not None
-        entry["dynamic"] = found is not None
-        if found is not None:
-            for field, value in found.items():
-                if field in ("groups", "aliases", "thinking"):
-                    continue
-                if value is not None:
-                    entry[field] = value
-            entry["groups"] = list(base.get("groups") or ())
-            entry["aliases"] = list(base.get("aliases") or ())
-            entry["thinking"] = dict(base.get("thinking") or {})
-        out.append(entry)
-    for entry in live.values():
-        entry = dict(entry)
-        entry["available"] = True
-        entry["dynamic"] = True
-        out.append(entry)
-    return out
-
-
-def available_source(realm):
-    """最近一次 available_models 的来源标签（未拉取过则 pending）。"""
-    realm = normalize_realm(realm)
-    if realm in _AVAIL_LAST_SOURCE:
-        return _AVAIL_LAST_SOURCE[realm]
-    cached = _AVAIL_CACHE.get(_AVAIL_LAST.get(realm) or "")
-    return cached["source"] if cached else "snapshot:pending"
 
 
 # ---------------------------------------------------------------------------
@@ -1039,11 +965,6 @@ def reload():
         _SNAPSHOT_CACHE.clear()
         _INDEX_CACHE.clear()
         _AVAIL_CACHE.clear()
-        _AVAIL_LAST.clear()
-        _AVAIL_LAST_SOURCE.clear()
-        for realm in REALMS:
-            _LIVE_NAMES[realm] = set()
-            _LIVE_ENTRIES[realm] = {}
         _static_init()
         refresh_exclusive_sets()
     return snapshot_report()
@@ -1226,37 +1147,55 @@ def selftest(verbose=True):
     check("available_models 动态优先: 快照条目不被收缩（仍列 20+）",
           len([m for m in live if m.get("chat")]) >= 20,
           str(len(live)))
-    check("available_models 字段覆盖（display_name 以动态为准）",
-          live_map["kimi-k3"]["display_name"] == "Kimi-K3-Live"
-          and live_map["kimi-k3"]["dynamic"] is True,
-          live_map["kimi-k3"]["display_name"])
-    check("available_models 动态独有模型追加且 available=True",
-          live_map.get("seed_m8", {}).get("available") is True
-          and live_map.get("seed_m8", {}).get("context_window") is None,
-          live_map.get("seed_m8"))
-    check("available_models 快照多出来的模型 available=False",
-          live_map["glm-5.3"]["available"] is False
-          and live_map["kimi-k3"]["available"] is True,
-          (live_map["glm-5.3"].get("available"),
-           live_map["kimi-k3"].get("available")))
-    check("model_entry 单查也认可用集（快照里但不在动态 = False）",
-          model_entry("glm-5.3", realm="cn")["available"] is False,
-          model_entry("glm-5.3", realm="cn")["available"])
-    check("动态实名进入解析表（大小写不敏感）",
-          resolve_upstream_key("deepseek-v3", "cn") == "deepseek-V3"
-          or resolve_upstream_key("seed_M8", "cn") == "seed_m8",
-          resolve_upstream_key("seed_M8", "cn"))
+    check("live label does not change inference ID",
+          live_map["kimi-k3"]["catalog_display_name"] == "Kimi-K3-Live"
+          and live_map["kimi-k3"]["display_name"] != "Kimi-K3-Live")
+    check("new live key is diagnostic only", live_map["seed_m8"]["available"] is False
+          and live_map["seed_m8"]["catalog_only"] is True)
+    check("partial UI data does not hide known models", live_map["glm-5.3"]["available"] is True)
+    check("live aliases never enter inference", resolve_upstream_key("seed_M8", "cn") == "seed_M8"
+          and model_entry("seed_m8", realm="cn")["known"] is False)
     payload_live = catalog_payload("cn", live=True, fetcher=_fake, refresh=True)
-    check("catalog_payload(live=True) 标记可用数",
-          payload_live["available_count"] == 2
-          and payload_live["count"] >= 20,
-          (payload_live["available_count"], payload_live["count"]))
-    live_entry_v3 = model_entry("seed_m8", realm="cn")
-    check("model_entry 认得动态独有模型",
-          live_entry_v3["upstream_key"] == "seed_m8"
-          and live_entry_v3["known"] is True,
-          live_entry_v3["upstream_key"])
+    check("diagnostic payload retains snapshot and new rows", payload_live["count"] >= 20)
 
+    # --- 实时目录字段：context / thinking / rate / catalog_only ---
+    fake_remote = [{
+        "name": "glm-5.4", "display_name": "GLM-5.4", "multimodal": True,
+        "status": True, "selectable": True, "functions": ["chat_v3"],
+        "features": json.dumps({
+            "multimodal": {"enable": True},
+            "reasoning": {"enable": True},
+            "consumption_rate": {"enable": True, "data": {"rate": 0.78}},
+        }),
+        "context_window_tokens": {"dev": 116000, "max": 1000000},
+        "reasoning_effort_config": {
+            "support_thinking": True,
+            "options": ["light", "high", "extra_high"],
+            "default_level": "high",
+        },
+    }]
+    remote_models, remote_src = available_models(
+        "cn", fetcher=lambda realm, account: fake_remote,
+        refresh=True, with_source=True)
+    remote_map = {m["upstream_key"]: m for m in remote_models}
+    glm54 = remote_map.get("glm-5.4") or {}
+    check("实时目录: source=dynamic", remote_src == "dynamic", remote_src)
+    check("实时目录: 新模型追加且标 catalog_only",
+          glm54.get("catalog_only") is True
+          and glm54.get("transport_known") is False,
+          (glm54.get("catalog_only"), glm54.get("transport_known")))
+    check("实时目录: context_window_tokens -> context_window",
+          glm54.get("context_window") == 116000
+          and glm54.get("context_window_max") == 1000000,
+          (glm54.get("context_window"), glm54.get("context_window_max")))
+    check("实时目录: reasoning_effort_config -> thinking",
+          glm54.get("thinking", {}).get("options")
+          == ["light", "high", "extra_high"]
+          and glm54.get("thinking", {}).get("default_level") == "high",
+          glm54.get("thinking"))
+    check("实时目录: features JSON 里的 consumption_rate",
+          glm54.get("consumption_rate") == 0.78,
+          glm54.get("consumption_rate"))
 
     fallback, fb_src = available_models(
         "cn", fetcher=lambda realm, account: (_ for _ in ()).throw(
