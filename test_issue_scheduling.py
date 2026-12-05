@@ -12,6 +12,7 @@
     python -m unittest test_issue_scheduling -v
     python test_issue_scheduling.py
 """
+import datetime
 import json
 import os
 import shutil
@@ -26,6 +27,8 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+import trae_accounts
+import trae_client
 import trae_scheduler
 import trae_tasks
 
@@ -257,6 +260,82 @@ class DailyCheckinPacingTests(Issue6TestBase):
                 accounts=[FakeAccount("cn1")], trigger="test")
         self.assertFalse(result["ok"])
         self.assertTrue(any("trae_client" in line for line in result["logs"]))
+
+    def test_single_checkin_persists_state_for_badge(self):
+        account = FakeAccount("cn1")
+        client = FakeClient()
+        with mock.patch.object(trae_tasks, "_client_module", lambda: client):
+            result = trae_tasks.run_checkin(account)
+        self.assertTrue(result["ok"])
+        checkin = account.extra.get("checkin") or {}
+        self.assertTrue(checkin.get("checked_in"))
+        self.assertEqual(checkin.get("credits"), 100)
+        self.assertTrue(checkin.get("at"))
+
+    def test_manual_batch_and_scheduled_badges_survive_reload(self):
+        pool = trae_accounts.AccountPool(os.path.join(self.tmp, "accounts"),
+                                         log=lambda *args, **kwargs: None)
+        accounts = [trae_accounts.Account({"uid": uid, "realm": "cn", "token": "fixture"},
+                                         directory=pool.dir)
+                    for uid in ("manual", "batch", "auto")]
+        for account in accounts:
+            account.save()
+        pacing, _ = self.make_pacing(interval=0, jitter=0)
+        client = FakeClient()
+        with mock.patch.object(trae_tasks, "_client_module", return_value=client):
+            trae_tasks.run_checkin(accounts[0])
+            trae_tasks.run_batch_daily_checkin(accounts[1:2], pacing=pacing)
+            trae_tasks.task_daily_checkin(accounts=accounts[2:], pacing=pacing, trigger="hour")
+        self.assertEqual(client.calls, ["manual", "batch", "auto"])
+        self.assertTrue(all(a.public()["checkedInToday"] for a in pool.load()))
+
+    def test_failed_and_out_of_order_status_do_not_erase_confirmation(self):
+        account = trae_accounts.Account({"uid": "fixture", "realm": "cn", "token": "fixture"},
+                                        directory=os.path.join(self.tmp, "accounts"))
+        now = local_epoch(2026, 12, 5, 10)
+        with mock.patch.object(trae_accounts, "_now", return_value=now):
+            trae_accounts.update_checkin_cache(account, {"checked_in": True, "credits": 200}, now - 2)
+            trae_accounts.update_checkin_cache(account, {"checked_in": False, "credits": 100}, now - 3)
+            trae_accounts.update_checkin_cache(account, {"credits": 0}, now - 1)
+            client = FakeClient(exception_on="fixture")
+            with mock.patch.object(trae_tasks, "_client_module", return_value=client):
+                self.assertFalse(trae_tasks.run_checkin(account)["ok"])
+            self.assertTrue(account.public()["checkedInToday"])
+            trae_accounts.update_checkin_cache(account, {"checked_in": False, "credits": 200}, now)
+            self.assertFalse(account.public()["checkedInToday"])
+            self.assertEqual(account.public()["lastCheckinDate"], "2026-12-05")
+
+    def test_public_validate_legacy_epoch_offsets_future_and_stale(self):
+        account = trae_accounts.Account({"uid": "fixture", "realm": "cn"})
+        now = local_epoch(2026, 12, 5, 0, 15)
+        past = now - 300
+        utc = datetime.datetime.fromtimestamp(past, datetime.timezone.utc)
+        offset = datetime.timezone(datetime.timedelta(hours=-12 if utc.day == 5 else 14))
+        for ts in (past, str(int(past * 1000)), utc.astimezone(offset).isoformat(),
+                   time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(past))):
+            with self.subTest(valid=ts):
+                account.extra = {"checkin": {"checked_in": True, "at": ts}}
+                self.assertTrue(account.public(now=now)["checkedInToday"])
+        for bad in (now + 1, "2026-12-05 00:16:00", "2026-12-05junk", "2026-12-05 27:00:00",
+                    "2026-02-30", float("nan"), float("inf"), None):
+            with self.subTest(invalid=bad):
+                account.extra = {"checkin": {"checked_in": True, "at": bad}}
+                self.assertFalse(account.public(now=now)["checkedInToday"])
+                self.assertEqual(account.public(now=now)["lastCheckinDate"], "")
+        account.extra = {"checkin": {"checked_in": True, "at": "2026-12-04 23:59:59"}}
+        self.assertFalse(account.public(now=now)["checkedInToday"])
+        self.assertEqual(account.public(now=now)["lastCheckinDate"], "2026-12-04")
+        account.extra = {"checkin": "invalid"}
+        self.assertFalse(account.public(now=now)["checkedInToday"])
+
+    def test_protocol_unknown_checked_in_is_not_false_observation(self):
+        account = trae_accounts.Account({"uid": "fixture", "realm": "cn", "token": "fake"})
+        with mock.patch.object(trae_client, "request_json", side_effect=[
+                {"checked_in": False, "credits": 100}, {"code": 0}, {"credits": 100}]):
+            result = trae_client.claim_checkin(account)
+        self.assertIsNone(result["checked_in"])
+        self.assertFalse(result["ok"])
+        self.assertGreater(result["observed_at"], 0)
 
     def test_batch_daily_checkin_uses_pacing(self):
         accounts = [FakeAccount("cn1"), FakeAccount("cn2"),
@@ -620,6 +699,34 @@ class SchedulerJitterTests(Issue6TestBase):
         self.assertEqual(status["checkin_pacing"]["interval"], 7.0)
         self.assertEqual(status["checkin_pacing"]["jitter"], 3.0)
         self.assertEqual(status["next_run_time"], "2026-11-11 09:00:00")
+
+    def test_scheduler_only_opted_in_disabled_cn_account_can_check_in(self):
+        off = FakeAccount("off")
+        opt_in = FakeAccount("opt-in")
+        tokenless = FakeAccount("tokenless", access_token="")
+        intl = FakeAccount("intl", realm="intl")
+        for account in (off, opt_in, tokenless, intl):
+            account.enabled = False
+            account.checkin_when_disabled = account is not off
+        active = FakeAccount("active")
+        for targets in ([off, opt_in, tokenless, intl], [off, opt_in, tokenless, intl, active]):
+            with self.subTest(mixed=active in targets):
+                client = FakeClient()
+                pacing, sleeps = self.make_pacing(interval=2, jitter=0)
+                scheduler, _, _ = self.make_scheduler(accounts=targets, pacing=pacing)
+                maintenance = []
+                def fake_maintenance(**kwargs):
+                    maintenance.append(list(kwargs["accounts"]))
+                    return {"ok": True}
+                impls = {name: fake_maintenance for name in trae_tasks.TASK_ORDER
+                         if name != "daily_checkin"}
+                with mock.patch.dict(trae_tasks._TASK_IMPLS, impls), mock.patch.object(
+                        trae_tasks, "_client_module", return_value=client):
+                    scheduler._run_cycle("fixture", trae_scheduler.CYCLE_HOUR)
+                self.assertEqual(client.calls, ["opt-in", "active"] if active in targets else ["opt-in"])
+                self.assertEqual(sleeps, [2.0] if active in targets else [])
+                self.assertEqual(maintenance, [[active]] * len(impls) if active in targets else [])
+                self.assertTrue(scheduler.last_cycle_stats["ok"])
 
     def test_cycle_passes_checkin_pacing_and_keeps_concurrency(self):
         scheduler, _, pool = self.make_scheduler(ratio=0.5)

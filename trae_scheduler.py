@@ -497,18 +497,19 @@ class Scheduler(object):
                                              time.localtime(started))
         self.last_cycle_kind = cycle_kind
         self.log("开始执行维护巡检 (%s)..." % trigger_reason)
-        accounts = [a for a in (getattr(self.pool, "accounts", []) or [])
-                    if getattr(a, "enabled", True)
+        source = list(getattr(self.pool, "accounts", []) or [])
+        accounts = [a for a in source if getattr(a, "enabled", True)
                     and trae_tasks._access_token(a)]
-        if not accounts:
+        checkin_accounts = [a for a in source if trae_tasks.checkin_enabled(a)]
+        if not accounts and not checkin_accounts:
             self.log("暂无可用的活跃账号，跳过本次巡检")
             self._save_state()
             return
         result = trae_tasks.run_all_tasks(
-            accounts=accounts, trigger=cycle_kind,
-            pacing=self.checkin_pacing)
-        for code in trae_tasks.TASK_ORDER:
-            item = (result.get("results") or {}).get(code) or {}
+            accounts=accounts, checkin_accounts=checkin_accounts, trigger=cycle_kind,
+            codes=None if accounts else ("daily_checkin",), pacing=self.checkin_pacing)
+        task_results = result.get("results") or {}
+        for code, item in task_results.items():
             self.log("%s：%s" % (trae_tasks.TASK_NAMES.get(code, code),
                                 item.get("summary") or ("成功" if item.get("ok")
                                                         else "失败")))
@@ -519,13 +520,13 @@ class Scheduler(object):
             "ok": bool(result.get("ok")),
             "duration_ms": int(duration * 1000),
             "accounts": len(accounts),
+            "checkin_accounts": sum(getattr(a, "realm", "cn") == "cn"
+                                    for a in checkin_accounts),
             "schedule_jitter_seconds": self.schedule_jitter_seconds,
             "checkin_pacing": self._schedule_pacing_view(),
-            "tasks": {code: {"ok": bool(((result.get("results") or {})
-                                         .get(code) or {}).get("ok")),
-                             "summary": (((result.get("results") or {})
-                                          .get(code) or {}).get("summary") or "")}
-                      for code in trae_tasks.TASK_ORDER},
+            "tasks": {code: {"ok": bool(item.get("ok")),
+                             "summary": item.get("summary") or ""}
+                      for code, item in task_results.items()},
         }
         self.last_cycle_stats = stats
         self.history.append({

@@ -1359,23 +1359,26 @@ def claim_checkin(account, realm=None, timeout=30):
     """
     account = _as_mapping(account)
     realm = normalize_realm(realm or realm_of(account))
+    observed_at = time.time()
     before = checkin_status(account, realm, timeout=timeout)
-    if before.get("checked_in"):
+    if before.get("checked_in") is True:
         return {"ok": True, "checked_in": True, "already": True,
                 "credits": int(before.get("credits") or 0),
-                "earned_credit": 0,
+                "earned_credit": 0, "observed_at": observed_at,
                 "message": "今日已签到（积分 %s）" % int(before.get("credits") or 0),
                 "raw": before}
     body = {"req_source": _checkin_req_source(realm)}
     raw = request_json(account, realm, PATH_CHECKIN_CLAIM, body, base="ug",
                        timeout=timeout)
+    observed_at = time.time()
     after = checkin_status(account, realm, timeout=timeout)
     before_credits = int(before.get("credits") or 0)
     after_credits = int(after.get("credits") or 0)
     earned = max(0, after_credits - before_credits)
-    ok = bool(after.get("checked_in")) and (not isinstance(raw, dict)
-                                            or raw.get("code") in (0, None))
-    return {"ok": ok, "checked_in": bool(after.get("checked_in")),
+    checked = after.get("checked_in")
+    ok = checked is True and (not isinstance(raw, dict) or raw.get("code") in (0, None))
+    return {"ok": ok, "checked_in": checked if isinstance(checked, bool) else None,
+            "observed_at": observed_at,
             "already": False, "credits": after_credits,
             "earned_credit": earned,
             "message": (("签到成功（积分 %s）" % after_credits) if ok

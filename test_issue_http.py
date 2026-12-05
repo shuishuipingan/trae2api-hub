@@ -31,6 +31,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from unittest import mock
 from http.server import ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -662,6 +663,49 @@ def main():
                 os.environ["TRAE_DESKTOP_DIRS"] = old_env
             A.import_desktop_credential = fake_import_desktop
             A._ACTIVE_POOL = saved_active
+
+        section("[check-in] 停用仍签到、面板鉴权、真实落盘")
+        import trae_tasks
+        opt_in = A.Account({"uid": "disabled-cn-7901", "realm": "cn", "enabled": False,
+                            "token": "OFFLINE-FIXTURE"}, directory=acc_dir)
+        opt_out = A.Account({"uid": "other-cn-7901", "realm": "cn", "enabled": False,
+                             "token": "OFFLINE-FIXTURE"}, directory=acc_dir)
+        for account in (opt_in, opt_out):
+            account.save()
+        pool.load()
+        key = opt_in.public()["uidHash"]
+        toggle = "/accounts/checkin-when-disabled"
+        code, _, _ = http.request("POST", toggle, {"uid": key, "value": True}, retry_abort=True)
+        check("未鉴权变更签到配置 -> 401", code == 401, code)
+        code, _, _ = http.request("POST", toggle, {"uid": key, "value": "false"}, token=token)
+        check("拒绝非布尔签到配置", code == 400 and not pool.get(key).checkin_when_disabled, code)
+        code, doc, _ = http.request("POST", toggle, {"uid": key, "value": True}, token=token)
+        pool.load()
+        check("uidHash 可区分相同尾号；设置重启保留，推理仍停用",
+              code == 200 and doc.get("checkinWhenDisabled") is True
+              and pool.get(key).checkin_when_disabled and not pool.get(key).ready()
+              and not pool.get(opt_out.uid).checkin_when_disabled, doc)
+        client = mock.Mock()
+        client.claim_checkin.return_value = {"ok": True, "checked_in": True, "credits": 100,
+                                              "earned_credit": 100}
+        with mock.patch.object(trae_tasks, "_client_module", return_value=client):
+            code, doc, _ = http.request("POST", "/accounts/checkin", {"uid": opt_out.uid}, token=token)
+            check("停用且未开启仍签到不调用上游", code == 200 and not doc["results"]
+                  and not client.claim_checkin.called, doc)
+            code, doc, _ = http.request("POST", "/accounts/checkin", {"uid": key}, token=token)
+            check("停用且开启仍签到显示徽标且保持旧结果契约", code == 200
+                  and len(doc["results"]) == 1 and doc["results"][0]["claimed"] == ["每日签到"]
+                  and any(a["uidHash"] == key and a["checkedInToday"] for a in doc["accounts"]), doc)
+            code, doc, _ = http.request("POST", "/tasks/run", {"uid": key}, token=token)
+            check("手动巡检对停用账号只运行每日签到", code == 200 and doc["ok"]
+                  and not any("Token 保活：" in line for line in doc["logs"])
+                  and client.claim_checkin.call_count == 2, doc)
+        pool.load()
+        check("签到徽标重启保留", pool.get(key).public()["checkedInToday"])
+        code, _, _ = http.request("POST", toggle, {"uid": key, "value": False}, token=token)
+        pool.load()
+        check("关闭仍签到重启保留，且不清空今日徽标", code == 200
+              and not pool.get(key).checkin_when_disabled and pool.get(key).public()["checkedInToday"])
 
         check("测试全程没有触发上游网络调用", sentinel["calls"] == 0,
               sentinel["calls"])
