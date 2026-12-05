@@ -590,13 +590,14 @@ class TestFallbackAndIdentity(ManagerCase):
         self.assertEqual(transport.calls, [])
 
     def test_unapproved_host_and_transport_exception_do_not_leak(self):
-        transport = Transport(error=RuntimeError("secret upstream token=abc"))
+        marker = "fixture-upstream-secret-not-an-oauth-state"
+        transport = Transport(error=RuntimeError("secret upstream token=" + marker))
         manager, recorder, _clock = self.make(transport)
         started = self.start_manual(manager)
         result = manager.complete_callback(callback_params(started["state"]))
         self.assertEqual(result["error"]["code"], "exchange_failed")
         self.assertNotIn("secret", json.dumps(result))
-        self.assertNotIn("abc", json.dumps(result))
+        self.assertNotIn(marker, json.dumps(result))
         self.assertEqual(recorder.rows, [])
 
 
