@@ -581,12 +581,12 @@ def test_secrets():
 
     # ---- 签到徽标字段（issue #16）----
     if acc is not None:
-        today = time.strftime("%Y-%m-%d")
-        yesterday = time.strftime("%Y-%m-%d",
-                                  time.localtime(time.time() - 86400))
+        now = time.mktime((2026, 12, 5, 6, 0, 0, 0, 0, -1))
+        today = "2026-12-05"
+        yesterday = "2026-12-04"
         acc.extra = {"checkin": {"checked_in": True,
-                                 "at": today + " 08:00:00"}}
-        pub_today = acc.public()
+                                 "at": today + " 05:00:00"}}
+        pub_today = acc.public(now=now)
         check("public() checkedInToday 认当天签到",
               pub_today.get("checkedInToday") is True,
               pub_today.get("checkedInToday"))
@@ -595,7 +595,7 @@ def test_secrets():
               pub_today.get("lastCheckinDate"))
         acc.extra = {"checkin": {"checked_in": True,
                                  "at": yesterday + " 08:00:00"}}
-        pub_old = acc.public()
+        pub_old = acc.public(now=now)
         check("public() 跨天不伪装今日已签到",
               pub_old.get("checkedInToday") is False,
               pub_old.get("checkedInToday"))
