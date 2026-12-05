@@ -109,11 +109,16 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.pool = mock.Mock()
         self.pool.pick.return_value = ACCOUNT
-        self.raw = mock.Mock(side_effect=RuntimeError("raw fixture intentionally stopped"))
+        account = P.trae_accounts.Account(vars(ACCOUNT), directory=directory.name)
+        self.pool.pick_for_session.side_effect = lambda **kw: None if kw["exclude"] else account
+        self.pool.accounts = [account]
+        self.pool.count_ready.return_value = 1
+        self.pool.guard.return_value = (True, "", "")
+        self.raw = mock.Mock(side_effect=P._trae_client.UpstreamError(4008, "raw fixture intentionally stopped"))
         self.qoder = mock.Mock(side_effect=AssertionError("unexpected Qoder route"))
         self.entry = {}
         config = mock.patch.multiple(P, POOL=self.pool, ACCOUNTS_DIR=directory.name,
-                                     open_upstream=self.raw, record_usage=mock.Mock(),
+                                     trae_open_chat=self.raw, record_usage=mock.Mock(),
                                      record_error=mock.Mock(), identify_key=lambda _: self.entry,
                                      auth_required=lambda: False)
         self.addCleanup(config.stop)
@@ -175,26 +180,42 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
             with self.subTest(model=model):
                 self.raw.reset_mock()
                 status, body = self.post("/v1/chat/completions", model)
-                self.assertEqual(status, 502, body)
+                self.assertEqual(status, 429, body)
                 self.raw.assert_called_once()
-                self.assertEqual(self.raw.call_args.args[0]["model"], model)
+                self.assertEqual(self.raw.call_args.args[2]["model_name"], P.trae_catalog.resolve_upstream_key(model, realm="cn"))
         self.assertEqual(self.requests, [])
 
-    def test_responses_and_anthropic_keep_raw_transport(self):
-        for path, payload in (("/v1/responses", {"input": "hi"}),
-                              ("/v1/messages", {"max_tokens": 32})):
+    def test_responses_route_solo_models_and_return_provider_usage(self):
+        for path, alias, key, group in (("/v1/responses", "GLM-5.3", "glm-5.3", WORK),
+                                        ("/responses", "DeepSeek-V4.1-Flash", "deepseek-v4.1-flash", WORK),
+                                        ("/v1/responses", "Seed-Code-solo", SEED, AGENT)):
+            with self.subTest(model=alias):
+                status, body = self.post(path, alias, input="hi", instructions="Be concise.", max_output_tokens=16)
+                self.assertEqual(status, 200, body)
+                result = json.loads(body)
+                self.assertEqual((result["object"], result["model"], result["status"]), ("response", alias, "completed"))
+                self.assertEqual(result["output"][0]["content"][0]["text"], "fixture reply")
+                self.assertEqual(result["usage"]["total_tokens"], 5)
+                self.assert_request(key, group)
+                sent = json.loads(self.requests[-1].data)
+                self.assertEqual([m["role"] for m in sent["messages"]], ["system", "user"])
+                self.assertEqual(sent["max_tokens"], 16)
+
+    def test_other_responses_and_anthropic_keep_raw_transport(self):
+        for path, model, payload in (("/v1/responses", "auto", {"input": "hi"}),
+                                     ("/v1/messages", SEED, {"max_tokens": 32})):
             with self.subTest(path=path):
                 self.raw.reset_mock()
-                status, body = self.post(path, SEED, **payload)
-                self.assertEqual(status, 502, body)
+                status, body = self.post(path, model, **payload)
+                self.assertEqual(status, 429, body)
                 self.raw.assert_called_once()
-                self.assertEqual(self.raw.call_args.args[0]["model"], SEED)
+                self.assertEqual(self.raw.call_args.args[2]["model_name"], P.trae_catalog.resolve_upstream_key(model, realm="cn"))
         self.assertEqual(self.requests, [])
 
     def test_banned_alias_and_canonical_model_block_all_spellings(self):
         for banned in ("Doubao-Seed-Code", "Seed-Code"):
             with mock.patch.object(P.trae_settings, "banned_models", return_value=[banned.lower()]):
-                for path in ("/v1/chat/completions", "/v1/agent/chat"):
+                for path in ("/v1/chat/completions", "/v1/agent/chat", "/v1/responses"):
                     for model in ("Seed-Code-solo", "Doubao-Seed-Code"):
                         with self.subTest(path=path, banned=banned, model=model):
                             status, body = self.post(path, model)
@@ -229,13 +250,188 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
 
     def test_intl_realm_binding_stops_cn_transport(self):
         self.entry["realm"] = "intl"
-        for path in ("/v1/chat/completions", "/v1/agent/chat"):
+        for path in ("/v1/chat/completions", "/v1/agent/chat", "/v1/responses"):
             with self.subTest(path=path):
                 status, body = self.post(path, "Qwen3.8-Flash-solo")
                 self.assertEqual(status, 400, body)
                 self.assertIn("国内版", body)
         self.pool.pick.assert_not_called()
         self.assertEqual(self.requests, [])
+
+
+def solo_frames(*objects):
+    return b"".join(("data: " + json.dumps(obj) + "\n\n").encode() for obj in objects)
+
+
+def response_events(body):
+    return [json.loads(line[5:]) for line in body.splitlines() if line.startswith("data:")]
+
+
+class SoloResponses(unittest.TestCase):
+    def setUp(self):
+        self.http = SoloHTTP("runTest")
+        self.addCleanup(self.http.doCleanups)
+        self.http.setUp()
+
+    def post(self, **kwargs):
+        return self.http.post("/v1/responses", "GLM-5.3", **kwargs)
+
+    def test_text_arrives_before_the_upstream_finishes(self):
+        release = threading.Event()
+
+        class Paused(io.BytesIO):
+            def __iter__(self):
+                yield b'data:{"response":"first"}\n'
+                if not release.wait(3):
+                    raise TimeoutError("client did not receive the first delta")
+                yield b'data:{"response":" second","finish_reason":"stop"}\n'
+
+        upstream = Paused()
+        with mock.patch.object(P.urllib.request, "urlopen", return_value=upstream):
+            conn = http.client.HTTPConnection(*self.http.server.server_address, timeout=5)
+            try:
+                conn.request("POST", "/v1/responses", json.dumps({"model": "GLM-5.3", "input": "hi", "stream": True}))
+                with conn.getresponse() as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.getheader("X-Trae-Realm"), "cn")
+                    for line in resp:
+                        if line.startswith(b"data:"):
+                            event = json.loads(line[5:])
+                            if event["type"] == "response.output_text.delta":
+                                self.assertEqual(event["delta"], "first")
+                                break
+                    else:
+                        self.fail("no text arrived while the provider was paused")
+                    release.set()
+                    end = response_events(resp.read().decode())[-1]
+                    self.assertEqual(end["type"], "response.completed")
+                    self.assertEqual(end["response"]["output_text"], "first second")
+                    self.assertNotIn("usage", end["response"])
+            finally:
+                release.set()
+                conn.close()
+        self.assertTrue(upstream.closed)
+
+    def test_function_and_freeform_tools_round_trip_with_names_and_ids(self):
+        raw_input = "hello\n世界"
+        schema = {"type": "object", "properties": {"n": {"type": "integer"}}}
+        tools = [{"type": "function", "name": "read", "parameters": schema},
+                 {"type": "namespace", "name": "editor", "tools": [
+                     {"type": "custom", "name": "write", "format": {"type": "text"}}]}]
+        first = {"type": "message", "role": "developer", "content": "Use the tools"}
+        for streaming in (False, True):
+            with self.subTest(stream=streaming):
+                self.http.frames = solo_frames(
+                    {"tool_calls": [{"index": 1, "id": "custom-1", "function_call": {
+                        "name": "editor__write", "arguments": '{"input":'}},
+                                    {"index": 0, "id": "fn-1", "function_call": {
+                                        "name": "read", "arguments": '{"n":'}}]},
+                    {"tool_calls": [{"index": 0, "function_call": {"arguments": "2}"}},
+                                    {"index": 1, "function_call": {"arguments": json.dumps(raw_input) + "}"}}]},
+                    {"finish_reason": "tool_calls", **USAGE})
+                code, body = self.post(stream=streaming, tools=tools, input=[first, {"role": "user", "content": "go"}])
+                self.assertEqual(code, 200, body)
+                if streaming:
+                    events = response_events(body)
+                    self.assertEqual(events[-1]["type"], "response.completed")
+                    response = events[-1]["response"]
+                else:
+                    response = json.loads(body)
+                fn, custom = response["output"]
+                self.assertEqual((fn["type"], fn["name"], fn["call_id"], json.loads(fn["arguments"])),
+                                 ("function_call", "read", "fn-1", {"n": 2}))
+                self.assertEqual((custom["type"], custom["namespace"], custom["name"], custom["call_id"], custom["input"]),
+                                 ("custom_tool_call", "editor", "write", "custom-1", raw_input))
+                self.assertEqual(response["usage"]["total_tokens"], 5)
+                if streaming:
+                    for typ, item, value in (("function_call_arguments", fn, fn["arguments"]),
+                                             ("custom_tool_call_input", custom, raw_input)):
+                        deltas = [e for e in events if e["type"] == "response." + typ + ".delta"]
+                        self.assertEqual("".join(e["delta"] for e in deltas), value)
+                        self.assertTrue(all(e["item_id"] == item["id"] for e in deltas))
+                sent = json.loads(self.http.requests[-1].data)
+                self.assertEqual([t["function"]["name"] for t in sent["tools"]], ["read", "editor__write"])
+                self.assertEqual(json.loads(sent["tools"][0]["function"]["parameters"]), schema)
+                self.assertEqual(sent["messages"][0]["role"], "system")
+                self.http.frames = SUCCESS
+                history = [first, fn, custom, {"type": "function_call_output", "call_id": "fn-1", "output": "read ok"},
+                           {"type": "custom_tool_call_output", "call_id": "custom-1", "output": "write ok"}]
+                code, body = self.post(input=history, tools=tools)
+                self.assertEqual(code, 200, body)
+                messages = json.loads(self.http.requests[-1].data)["messages"]
+                self.assertEqual([(m["name"], m["tool_call_id"]) for m in messages if m["role"] == "tool"],
+                                 [("read", "fn-1"), ("editor__write", "custom-1")])
+                self.assertEqual(json.loads(messages[1]["tool_calls"][1]["function_call"]["arguments"]), {"input": raw_input})
+
+    def test_partial_streams_fail_once_without_executable_tools(self):
+        for tail in (({"code": 4001, "message": "provider error"},), (),
+                     ({"tool_calls": [{"function_call": {"name": "read", "arguments": '{"n":'}}]}, {"finish_reason": "stop"}),
+                     ({"tool_calls": [{"function_call": {"name": "read", "arguments": "{}"}}]}, {"finish_reason": "length"})):
+            with self.subTest(tail=tail):
+                self.http.frames = solo_frames({"response": "partial"}, *tail)
+                before = len(self.http.requests)
+                code, body = self.post(stream=True, input="hi")
+                self.assertEqual(code, 200, body)
+                events = response_events(body)
+                self.assertEqual([e["type"] for e in events if e["type"] in
+                                  ("response.completed", "response.incomplete", "response.failed")], ["response.failed"])
+                self.assertEqual(events[0]["response"]["id"], events[-1]["response"]["id"])
+                self.assertEqual([e["sequence_number"] for e in events], list(range(1, len(events) + 1)))
+                self.assertFalse(any(e.get("item", {}).get("type") in ("function_call", "custom_tool_call") for e in events))
+                self.assertEqual(len(self.http.requests), before + 1)
+                self.assertTrue(self.http.responses[-1].closed)
+        P.record_usage.assert_not_called()
+
+    def test_retry_before_output_keeps_solo_transport_and_response_id(self):
+        for stream in (True, False):
+            first = io.BytesIO(solo_frames({"code": 3003, "message": "upstream unavailable"}))
+            second = io.BytesIO(SUCCESS)
+            with self.subTest(stream=stream), mock.patch.object(
+                    P.urllib.request, "urlopen", side_effect=[first, second]) as opened, mock.patch.object(P.time, "sleep"):
+                status, body = self.post(input="retry", stream=stream)
+                self.assertEqual(status, 200, body)
+                self.assertEqual([call.args[0].full_url for call in opened.call_args_list], [ENDPOINT, ENDPOINT])
+                self.assertTrue(first.closed and second.closed)
+                if stream:
+                    events = response_events(body)
+                    starts = [e["response"]["id"] for e in events if e["type"] == "response.created"]
+                    self.assertEqual(starts, [events[-1]["response"]["id"]])
+                    self.assertEqual([e["sequence_number"] for e in events], list(range(1, len(events) + 1)))
+                    self.assertEqual(events[-1]["type"], "response.completed")
+                else:
+                    self.assertEqual(json.loads(body)["output_text"], "fixture reply")
+
+    def test_length_limit_on_plain_text_returns_incomplete(self):
+        self.http.frames = solo_frames({"response": "short", "finish_reason": "length"})
+        for streaming in (True, False):
+            status, body = self.post(stream=streaming, input="hi")
+            self.assertEqual(status, 200)
+            if streaming:
+                last = response_events(body)[-1]
+                self.assertEqual(last["type"], "response.incomplete")
+                obj = last["response"]
+            else:
+                obj = json.loads(body)
+            self.assertEqual((obj["status"], obj["incomplete_details"]["reason"]), ("incomplete", "max_output_tokens"))
+
+    def test_context_key_quota_and_invalid_images_stop_before_upstream(self):
+        with mock.patch.object(P.trae_settings, "model_context", return_value={"glm-5.3": "1"}):
+            status, body = self.post(input="some words")
+            self.assertEqual(status, 400, body)
+            self.assertIn("context budget", body)
+        self.http.entry["models"] = [SEED]
+        self.assertEqual(self.post(input="hi")[0], 400)
+        self.http.entry.clear()
+        self.http.pool.guard.return_value = (False, "daily_token_limit", "daily limit")
+        status, body = self.post(input="hi")
+        self.assertEqual(status, 429, body)
+        self.http.pool.guard.return_value = (True, "", "")
+        img = {"role": "user", "content": [{"type": "input_image", "image_url": "https://example.invalid/image"}]}
+        self.assertEqual(self.post(input=[img], stream=True)[0], 400)
+        self.assertEqual(self.post(input="next", previous_response_id="unknown")[0], 400)
+        self.assertEqual(self.post(input=[])[0], 400)
+        self.assertEqual(self.post(input=[{"type": "function_call_output", "call_id": "missing", "output": "x"}])[0], 400)
+        self.assertEqual(self.http.requests, [])
 
 
 class QuietHandler(P.Handler):
