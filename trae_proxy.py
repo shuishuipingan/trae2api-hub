@@ -428,8 +428,10 @@ def install_console_close_handler():
         def _handler(event):
             if event in (CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT):
                 try:
-                    sys.stdout.flush()
-                except Exception:
+                    reason = {CTRL_CLOSE_EVENT: "console close", CTRL_LOGOFF_EVENT: "logoff",
+                              CTRL_SHUTDOWN_EVENT: "system shutdown"}[event]
+                    os.write(2, ("[trae2api] Windows stop signal: " + reason + "\n").encode("ascii"))
+                except OSError:
                     pass
                 os._exit(0)
             return False
@@ -4333,6 +4335,7 @@ def apply_project_update(tag="", tarball_url=""):
             close_fds=True,
         )
         # flush the HTTP response, then release the port for the helper.
+        log("stopping current gateway for update restart", tag="update")
         threading.Timer(0.8, lambda: os._exit(0)).start()
         return {
             "ok": True,
@@ -6009,8 +6012,25 @@ def _solo_tools(payload):
     return out
 
 
-_SOLO_IMAGE_LIMIT = 5 * 1024 * 1024
-_SOLO_IMAGE_TOTAL_LIMIT = 10 * 1024 * 1024
+def _solo_image_limits():
+    """Image budgets are server configuration, in decoded bytes."""
+    names = ("TRAE_SOLO_MAX_IMAGE_BYTES", "TRAE_SOLO_MAX_TOTAL_IMAGE_BYTES")
+    limits = []
+    for name, default in zip(names, (5 * 1024 * 1024, 10 * 1024 * 1024)):
+        try:
+            value = int(os.environ.get(name, default))
+            if value > 0:
+                limits.append(value)
+                continue
+        except ValueError:
+            pass
+        raise ValueError(f"{name} must be a positive integer in bytes")
+    if limits[0] > limits[1]:
+        raise ValueError(f"{names[0]} cannot exceed {names[1]}")
+    return tuple(limits)
+
+
+_SOLO_IMAGE_LIMIT, _SOLO_IMAGE_TOTAL_LIMIT = _solo_image_limits()
 _SOLO_IMAGE_HEADERS = frozenset("data:" + mime + ";base64" for mime in
                                ("image/png", "image/jpeg", "image/webp", "image/gif"))
 
@@ -6030,8 +6050,14 @@ def _solo_inline_image(part, role, remaining):
     if not sep or header not in _SOLO_IMAGE_HEADERS or not encoded:
         raise SoloImageError("SOLO supports only inline base64 PNG, JPEG, WebP or GIF images; remote URLs are not supported")
     limit = min(_SOLO_IMAGE_LIMIT, remaining)
+    def too_large():
+        scope = "single image" if _SOLO_IMAGE_LIMIT <= remaining else "request total"
+        return SoloImageError(
+            f"SOLO image size limit exceeded ({scope}; decoded limits: "
+            f"{_SOLO_IMAGE_LIMIT} bytes per image, {_SOLO_IMAGE_TOTAL_LIMIT} bytes per request)")
+
     if len(encoded) > 4 * ((limit + 2) // 3):
-        raise SoloImageError("SOLO image size limit exceeded (5 MiB per image, 10 MiB per request)")
+        raise too_large()
     try:
         decoded = base64.b64decode(encoded, validate=True)
     except ValueError:
@@ -6039,7 +6065,7 @@ def _solo_inline_image(part, role, remaining):
     if not decoded:
         raise SoloImageError("Invalid base64 data in SOLO image")
     if len(decoded) > limit:
-        raise SoloImageError("SOLO image size limit exceeded (5 MiB per image, 10 MiB per request)")
+        raise too_large()
     return {"type": "image_url", "image_url": {"url": url}}, len(decoded)
 
 
@@ -12417,8 +12443,9 @@ def main():
     _ctrl_handler = install_console_close_handler()
     try:
         server.serve_forever()
+        log("HTTP server loop stopped")
     except KeyboardInterrupt:
-        log("bye")
+        log("stopping gateway: Ctrl+C / KeyboardInterrupt")
     finally:
         try:
             server.server_close()

@@ -103,13 +103,16 @@ echo.
 rem Pass --api-key only when the user supplied one; otherwise the gateway
 rem mints a random key on first run and prints it below.
 if "%KEY%"=="" goto run_nokey
-"%PYEXE%" "%SCRIPT%" --port %PORT% --lan --api-key %KEY%
+"%PYEXE%" -u -X faulthandler "%SCRIPT%" --port %PORT% --lan --api-key "%KEY%"
+set "SERVER_EXIT=%ERRORLEVEL%"
 goto after_run
 
 :run_nokey
-"%PYEXE%" "%SCRIPT%" --port %PORT% --lan
+"%PYEXE%" -u -X faulthandler "%SCRIPT%" --port %PORT% --lan
 
+set "SERVER_EXIT=%ERRORLEVEL%"
 :after_run
 echo.
-echo [server exited]
+echo [server exited, exit code %SERVER_EXIT%]
 pause
+exit /b %SERVER_EXIT%

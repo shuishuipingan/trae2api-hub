@@ -99,8 +99,10 @@ echo   Press Ctrl+C to stop.
 echo ===========================================================
 echo.
 
-"%PYEXE%" "%SCRIPT%" --port %PORT%
+"%PYEXE%" -u -X faulthandler "%SCRIPT%" --port %PORT%
 
+set "SERVER_EXIT=%ERRORLEVEL%"
 echo.
-echo [server exited]
+echo [server exited, exit code %SERVER_EXIT%]
 pause
+exit /b %SERVER_EXIT%

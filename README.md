@@ -453,8 +453,14 @@ CN 的 SOLO/Agent 模型通过纯 HTTP 通道执行：
 
 支持视觉的 SOLO 模型可在 `user` 消息中接收 `image_url`，其中 `image_url.url`
 必须是 `data:image/png;base64,...` 等内联图片（PNG、JPEG、WebP 或 GIF）。
-每张图的 base64 解码后最多 5 MiB，每次请求合计最多 10 MiB。
-SOLO 不接收远程图片 URL；这些请求会返回 400，而非静默丢图。
+默认按 Base64 解码后的字节数计限：单图 5 MiB、整次请求 10 MiB（含历史消息中的图片）。图片过大时可以在发送端压缩或移除旧图；自管网关也可以在启动前通过环境变量调整：
+
+```dotenv
+TRAE_SOLO_MAX_IMAGE_BYTES=10485760
+TRAE_SOLO_MAX_TOTAL_IMAGE_BYTES=25165824
+```
+
+上例分别设为 10 MiB 和 24 MiB。两个配置均须为正整数字节数，单图上限不能大于请求合计上限。使用本仓库 Compose 时，可把配置写入同目录的 `.env`，然后执行 `docker compose up -d --build trae2api-hub`。自定义 Compose 文件需在服务的 `environment` 中显式传入配置。JSON 请求体另受 `TRAE_MAX_PAYLOAD_BYTES` 限制（默认 50 MiB，按编码后大小，Base64 约增加三分之一）；提高网关上限不会改变上游模型的图片限制。SOLO 不接收远程图片 URL；这些请求会返回 400，而非静默丢图。
 
 示例：
 

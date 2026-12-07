@@ -19,6 +19,8 @@ services:
       # ^ 留空：容器以 --lan 启动，首次自动生成随机 Key 写入 accounts/settings.json
       #   并打印在日志（docker compose logs trae2api-hub | grep -i "api key"）
       - TZ=Asia/Shanghai
+      - TRAE_SOLO_MAX_IMAGE_BYTES=${TRAE_SOLO_MAX_IMAGE_BYTES:-5242880}
+      - TRAE_SOLO_MAX_TOTAL_IMAGE_BYTES=${TRAE_SOLO_MAX_TOTAL_IMAGE_BYTES:-10485760}
     volumes:
       # 持久化挂载账号凭证与用量流水
       # NAS / 长期部署建议改成绝对路径，避免源码目录被重装覆盖时连数据一起删掉
