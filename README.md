@@ -447,9 +447,12 @@ CN 的 SOLO/Agent 模型通过纯 HTTP 通道执行：
 ### 已接入
 
     /v1/chat/completions  -> 自动识别 20 个 SOLO 模型
+    /v1/responses         -> 同一批国内版模型，支持 JSON 回复和流式 SSE
     /v1/agent/chat        -> 显式 Agent 入口
 
-两个入口均支持上述两个 Agent 专有模型的目录别名，也接受这些名称加 `-solo` 后缀。
+三个入口均支持上述两个 Agent 专有模型的目录别名，也接受这些名称加 `-solo` 后缀。
+
+Codex 的自定义提供商可将 `base_url` 指向网关的 `/v1`，使用 `wire_api = "responses"` 和 `supports_websockets = false`。流式请求会逐段返回正文。函数工具和自由格式工具由客户端执行，工具结果使用同一个 `call_id` 回传。多轮请求需要把历史放在 `input` 中。
 
 支持视觉的 SOLO 模型可在 `user` 消息中接收 `image_url`，其中 `image_url.url`
 必须是 `data:image/png;base64,...` 等内联图片（PNG、JPEG、WebP 或 GIF）。

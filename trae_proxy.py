@@ -32,10 +32,12 @@ trae_client 存在时优先使用它（协议客户端），缺失时回落到�
 import argparse
 import base64
 import hashlib
+import http.client
 import shutil
 import tarfile
 import tempfile
 from collections import deque
+from functools import partial
 import re
 import json
 import os
@@ -134,6 +136,14 @@ def _solo_agent_only_key(model):
     if key not in SOLO_AGENT_ONLY:
         key = trae_catalog.resolve_upstream_key(name, realm="cn")
     return key if key in SOLO_AGENT_ONLY else None
+
+
+def _routed_solo_key(model):
+    """Return the CN SOLO key for model names dispatched by the Chat endpoint."""
+    name = str(model or "")
+    if name in SOLO_AGENT_MODELS:
+        return SOLO_MODEL_ALIASES.get(name, name)
+    return _solo_agent_only_key(name)
 
 
 def solo_function_for(model):
@@ -6077,8 +6087,12 @@ _SOLO_IMAGE_HEADERS = frozenset("data:" + mime + ";base64" for mime in
                                ("image/png", "image/jpeg", "image/webp", "image/gif"))
 
 
+class SoloRequestError(RuntimeError):
+    """The client request cannot be represented on the SOLO upstream."""
+
+
 class SoloImageError(ValueError):
-    """An invalid or unsupported image in the request, not an upstream error."""
+    """An invalid or unsupported image in the request."""
 
 
 def _solo_inline_image(part, role, remaining):
@@ -6166,7 +6180,7 @@ def _solo_messages(payload):
                 fn = call.get("function") if isinstance(call.get("function"), dict) else {}
                 name = str(fn.get("name") or "").strip()
                 if not name:
-                    raise RuntimeError("assistant.tool_calls 缺少 function.name，无法回灌上游")
+                    raise SoloRequestError("assistant.tool_calls 缺少 function.name，无法回灌上游")
                 arguments = fn.get("arguments")
                 if isinstance(arguments, (dict, list)):
                     arguments = json.dumps(arguments, ensure_ascii=False)
@@ -6187,9 +6201,9 @@ def _solo_messages(payload):
             call_id = str(item.get("tool_call_id") or "").strip()
             name = id_to_name.get(call_id) or str(item.get("name") or "").strip()
             if not call_id:
-                raise RuntimeError("tool 消息缺少 tool_call_id，无法回灌上游")
+                raise SoloRequestError("tool 消息缺少 tool_call_id，无法回灌上游")
             if not name:
-                raise RuntimeError("无法把 tool_call_id 映射到工具名（历史里缺少对应 assistant.tool_calls）")
+                raise SoloRequestError("无法把 tool_call_id 映射到工具名（历史里缺少对应 assistant.tool_calls）")
             message["tool_call_id"] = call_id
             message["name"] = name
         if not message["content"] and not message.get("tool_calls"):
@@ -6226,13 +6240,29 @@ def _solo_tool_calls(slots):
     return out
 
 
-def trae_solo_chat(account, payload, timeout=180):
-    """POST /api/agent/v3/llm_utils_chat (function=solo_work_lite / solo_agent_remote).
+def _solo_body(payload, model):
+    messages = _solo_messages(payload)
+    if not messages:
+        raise SoloRequestError("messages must not be empty")
+    try:
+        max_tokens = int(payload.get("max_tokens") or 1000000)
+    except (ValueError, TypeError, OverflowError):
+        raise SoloRequestError("SOLO max_tokens must be an integer") from None
+    body = {
+        "messages": messages,
+        "function": solo_function_for(model),
+        "stream": True,
+        "config_name": model,
+        "model": model,
+        "max_tokens": max_tokens,
+    }
+    tools = _solo_tools(payload)
+    if tools:
+        body["tools"] = tools
+    return body
 
-    This is the portable Trae SOLO channel used by Agent models. It only needs
-    the account access token plus the device identity; no SQLCipher, no AHA,
-    no local Trae CN process.
-    """
+
+def _open_solo_chat(account, body_bytes, timeout):
     # SOLO is the consumer CN transport too; never send a tenant token here.
     trae_accounts.ensure_personal_account(account)
     token = str(getattr(account, "token", "") or "").strip()
@@ -6269,91 +6299,123 @@ def trae_solo_chat(account, payload, timeout=180):
         "X-Device-Brand": "83DG",
         "Request-Traffic-Type": "prod",
     }
-    model = str(payload.get("model") or "deepseek-v4.1-flash").strip()
-    model = (_solo_agent_only_key(model)
-             or SOLO_MODEL_ALIASES.get(model, model).removesuffix("-solo"))
-    messages = _solo_messages(payload)
-    if not messages:
-        raise RuntimeError("messages must not be empty")
-    body = {
-        "messages": messages,
-        "function": solo_function_for(model),
-        "stream": True,
-        "config_name": model,
-        "model": model,
-        "max_tokens": int(payload.get("max_tokens") or 1000000),
-    }
-    tools = _solo_tools(payload)
-    if tools:
-        body["tools"] = tools
     req = urllib.request.Request(
         "https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat",
-        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-        headers=headers, method="POST")
-    try:
-        resp = urllib.request.urlopen(req, timeout=timeout)
-    except urllib.error.HTTPError as exc:
-        detail = exc.read(2000).decode("utf-8", "replace")
-        raise RuntimeError("solo HTTP %s: %s" % (exc.code, detail[:800]))
-    text_parts = []
-    reasoning_parts = []
+        data=body_bytes, headers=headers, method="POST")
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def _solo_deltas(resp):
+    """Yield (chat delta, finish reason, usage). Release calls only after validation."""
+    has_text = False
     tool_slots = {}
-    finish_reason = "stop"
-    usage = {}
-    try:
-        for raw_line in resp:
-            event = _solo_data_object(raw_line.decode("utf-8", "replace"))
-            if event is None:
+    finish_reason = None
+    usage = None
+    for raw_line in resp:
+        line = raw_line.decode("utf-8", "replace").strip()
+        if line.startswith("data:") and line[5:].strip() == "[DONE]":
+            finish_reason = finish_reason or "stop"
+            break
+        event = _solo_data_object(line)
+        if event is None:
+            continue
+        terminal = _terminal_provider_from_payload(event)
+        if terminal is not None:
+            raise terminal
+        if event.get("code") not in (None, 0, "0") or event.get("error"):
+            code = event.get("code")
+            message = event.get("message") or event.get("msg") or event.get("error") or ""
+            status, _, _ = trae_error_status(code, message)
+            raise UpstreamStatus(status, "solo error %s: %s" % (code, message))
+        delta = {}
+        if event.get("reasoning_content"):
+            delta["reasoning_content"] = str(event["reasoning_content"])
+        if event.get("response"):
+            delta["content"] = str(event["response"])
+            has_text = True
+        if delta:
+            yield delta, None, None
+        # 上游 tool_calls 是增量帧：首帧给 id/name，后续帧只给 arguments 片段
+        for call in event.get("tool_calls") or []:
+            if not isinstance(call, dict):
                 continue
-            if event.get("code") not in (None, 0):
-                raise RuntimeError("solo error %s: %s" % (event.get("code"), event.get("message") or event.get("msg") or ""))
-            if event.get("response"):
-                text_parts.append(str(event["response"]))
-            if event.get("reasoning_content"):
-                reasoning_parts.append(str(event["reasoning_content"]))
-            # 上游 tool_calls 是增量帧：首帧给 id/name，后续帧只给 arguments 片段
-            for call in event.get("tool_calls") or []:
-                if not isinstance(call, dict):
-                    continue
-                try:
-                    index = int(call.get("index") or 0)
-                except (TypeError, ValueError):
-                    index = 0
-                slot = tool_slots.setdefault(index, {"id": "", "name": "", "arguments": ""})
-                if call.get("id"):
-                    slot["id"] = str(call["id"])
-                fn = call.get("function_call")
-                if isinstance(fn, dict):
-                    if fn.get("name"):
-                        slot["name"] = str(fn["name"])
-                    fragment = fn.get("arguments")
-                    if isinstance(fragment, str) and fragment:
-                        slot["arguments"] += fragment
-            if event.get("finish_reason"):
-                finish_reason = str(event["finish_reason"])
-            if "prompt_tokens" in event:
-                usage = {"prompt_tokens": int(event.get("prompt_tokens") or 0),
-                         "completion_tokens": int(event.get("completion_tokens") or 0),
-                         "total_tokens": int(event.get("total_tokens") or 0)}
-    finally:
-        try:
-            resp.close()
-        except Exception:
-            pass
-    content = "".join(text_parts)
-    tool_calls = _solo_tool_calls(tool_slots)
-    if not content and not tool_calls:
-        raise RuntimeError("solo returned empty content")
-    if tool_calls:
-        # 上游若在工具调用没走完就结束（长度截断 / 内容过滤 / 其它失败终止），
-        # 这些 tool_calls 不可执行，不能包装成 finish_reason=tool_calls 给下游。
+            try:
+                index = int(call.get("index") or 0)
+            except (TypeError, ValueError):
+                index = 0
+            slot = tool_slots.setdefault(index, {"id": "", "name": "", "arguments": ""})
+            if call.get("id"):
+                slot["id"] = str(call["id"])
+            fn = call.get("function_call")
+            if isinstance(fn, dict):
+                if fn.get("name"):
+                    slot["name"] = str(fn["name"])
+                fragment = fn.get("arguments")
+                if isinstance(fragment, str) and fragment:
+                    slot["arguments"] += fragment
+        if event.get("finish_reason"):
+            finish_reason = str(event["finish_reason"])
+        if "prompt_tokens" in event:
+            try:
+                usage = {key: int(event.get(key) or 0) for key in
+                         ("prompt_tokens", "completion_tokens", "total_tokens")}
+            except (TypeError, ValueError):
+                # 用量字段畸形只影响记账（记为 usage_missing），不能把已经
+                # 生成好的正文变成半截断流。
+                usage = None
+    if not finish_reason:
+        raise UpstreamStatus(502, "SOLO stream ended before a finish reason or [DONE]")
+    if tool_slots:
         if finish_reason not in ("stop", "tool_calls"):
-            raise RuntimeError("solo 终止原因 %s，tool_calls 可能不完整，拒绝返回" % finish_reason)
+            raise InvalidToolArguments()
+        try:
+            calls = _solo_tool_calls(tool_slots)
+        except RuntimeError as exc:
+            raise InvalidToolArguments() from exc
+        yield {"tool_calls": calls}, None, None
         finish_reason = "tool_calls"
-    return {"content": content, "reasoning": "".join(reasoning_parts),
-            "tool_calls": tool_calls,
-            "finish_reason": finish_reason, "usage": usage,
-            "model": model}
+    elif not has_text:
+        raise UpstreamStatus(502, "solo returned empty content")
+    if usage is not None:
+        yield None, None, usage
+    yield {}, finish_reason, None
+
+
+def trae_solo_chat(account, payload, timeout=180):
+    """Collect the SOLO stream for the Chat Completions and agent endpoints."""
+    name = str(payload.get("model") or "deepseek-v4.1-flash").strip()
+    model = _routed_solo_key(name) or name.removesuffix("-solo")
+    # Validate the account before processing the request, including empty requests.
+    trae_accounts.ensure_personal_account(account)
+    body = json.dumps(_solo_body(payload, model), ensure_ascii=False).encode("utf-8")
+    try:
+        resp = _open_solo_chat(account, body, timeout)
+    except urllib.error.HTTPError as exc:
+        with exc:
+            detail = exc.read(2000).decode("utf-8", "replace")
+        raise RuntimeError("solo HTTP %s: %s" % (exc.code, detail[:800])) from exc
+    text, reasoning = [], []
+    calls, usage, finish = [], {}, None
+    try:
+        for delta, reason, counts in _solo_deltas(resp):
+            if delta:
+                if "content" in delta:
+                    text.append(delta["content"])
+                if "reasoning_content" in delta:
+                    reasoning.append(delta["reasoning_content"])
+                if "tool_calls" in delta:
+                    calls = delta["tool_calls"]
+            if counts is not None:
+                usage = counts
+            if reason:
+                finish = reason
+    except UpstreamStatus as exc:
+        raise RuntimeError(exc.detail) from exc
+    finally:
+        resp.close()
+    return {"content": "".join(text), "reasoning": "".join(reasoning),
+            "tool_calls": calls, "finish_reason": finish, "usage": usage, "model": model}
+
 
 def trae_open_chat(account, realm, body, host=None, timeout=600):
     """打开一次 llm_raw_chat（始终流式返回 SSE，协议 §六）。"""
@@ -7596,7 +7658,7 @@ def should_retry_envelope(exc, emitted_bytes, attempt):
 
 
 def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
-                                  holder, account):
+                                  holder, account, *, opener=None):
     """非流式：流内瞬时错误信封 / 传输抖动 -> 重开上游重新聚合。
 
     仅用于客户端尚未收到任何字节的非流式路径。返回 (chat_obj, account)：
@@ -7605,6 +7667,7 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
       - 传输层瞬时错误（TLS EOF 等）同样触发重开
     传入的 resp 由调用方的 with/finally 关闭；本函数只负责关闭重开的新连接。
     """
+    opener = opener or open_upstream
     cur = resp
     try:
         for attempt in range(TRANSIENT_MAX_RETRIES + 1):
@@ -7622,7 +7685,7 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                        TRANSIENT_MAX_RETRIES + 1), level="WARN", tag="chat")
                 time.sleep(attempt + 1)
                 try:
-                    new_resp, account, _ = open_upstream(
+                    new_resp, account, _ = opener(
                         payload, session_key=session_key, target_realm=realm)
                 except TerminalProviderError:
                     raise
@@ -7646,7 +7709,7 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                        str(exc)[:120]), level="WARN", tag="chat")
                 time.sleep(attempt + 1)
                 try:
-                    new_resp, account, _ = open_upstream(
+                    new_resp, account, _ = opener(
                         payload, session_key=session_key, target_realm=realm)
                 except TerminalProviderError:
                     raise
@@ -7722,7 +7785,7 @@ def pool_guard(account, model, realm, tokens=0):
     return bool(result), "", ""
 
 
-def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None):
+def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, *, solo_model=None):
     """构造 Trae 请求体并打开上游 SSE。返回 (resp, account, body_bytes)。
 
     usage_ctx：可选**出参** dict，回填推理档位审计信息（effort_requested =
@@ -7746,10 +7809,15 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None):
                 % (realm, CURRENT_REALM, model), tag="realm")
             if usage_ctx is not None:
                 usage_ctx["realm_reason"] = auto_realm_reason(model, realm)
-    model_key = trae_catalog.resolve_upstream_key(model, realm=realm)
-
-    # 请求体与账号无关（鉴权在头上），构造一次即可
-    body_obj = build_trae_body(payload, None, model_key, realm=realm)
+    # Both transports share account selection, quota guards and the lifetime of the slot.
+    model_key = solo_model or trae_catalog.resolve_upstream_key(model, realm=realm)
+    if solo_model:
+        enforce_model_context(payload, model, realm)
+        if model_key != model:
+            enforce_model_context(payload, model_key, realm)
+        body_obj = _solo_body(payload, model_key)
+    else:
+        body_obj = build_trae_body(payload, None, model_key, realm=realm)
     body_bytes = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
     if usage_ctx is not None:
         usage_ctx["effort_requested"] = requested_effort(payload)
@@ -7817,7 +7885,9 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None):
         while True:
             terminal = None
             try:
-                if _trae_client is not None and hasattr(_trae_client, "open_chat"):
+                if solo_model:
+                    resp = _open_solo_chat(account, body_bytes, timeout=180)
+                elif _trae_client is not None and hasattr(_trae_client, "open_chat"):
                     resp = trae_open_chat(account, realm, body_obj, timeout=600)
                 else:
                     url = validate_public_http_url(
@@ -8154,6 +8224,17 @@ def iter_inner_sse(resp, holder=None, allowed_names=None):
             payload["usage"] = usage
         return ("data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
                 ).encode("utf-8")
+
+    if holder.get("solo_model"):
+        try:
+            for delta, finish, usage in _solo_deltas(resp):
+                if usage is not None:
+                    holder["usage"] = usage
+                yield frame(delta, finish, usage)
+        except (OSError, http.client.HTTPException, ValueError, TypeError) as exc:
+            # A socket reset on the provider side still needs a terminal event downstream.
+            raise UpstreamStatus(502, "SOLO stream interrupted: %s" % exc) from exc
+        return
 
     for event, data in iter_trae_events(resp):
         obj = data if isinstance(data, dict) else {}
@@ -8527,6 +8608,60 @@ def _unwrap_custom_input(args):
     return args
 
 
+def _solo_response_tools(tools, messages, tool_choice=None):
+    """Map client-side Responses tools to SOLO functions and retain their wire identities."""
+    declared = []
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        if tool.get("type") == "namespace":
+            declared.extend((tool.get("name"), member) for member in tool.get("tools") or []
+                            if isinstance(member, dict))
+        else:
+            declared.append((None, tool))
+    # Reserve top-level names so even colliding namespace/member spellings stay distinct.
+    reserved = {tool.get("name") for ns, tool in declared if not ns}
+    namespaces = {}
+    custom = set()
+    functions = []
+    for namespace, tool in declared:
+        name = tool.get("name")
+        if not name or tool.get("type") not in ("function", "custom"):
+            continue  # Hosted tools have no executor on the SOLO upstream.
+        alias = name
+        if namespace:
+            alias = "%s__%s" % (namespace, name)
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", alias) or alias in reserved:
+                suffix = hashlib.sha256(json.dumps([namespace, name]).encode()).hexdigest()[:16]
+                label = re.sub(r"[^A-Za-z0-9_-]", "_", name[:44])
+                alias = "ns_%s_%s" % (label, suffix)
+            n = 0
+            while alias in reserved:
+                n += 1
+                alias = "%s_%d" % (alias[:48], n)
+            reserved.add(alias)
+            namespaces[alias] = (namespace, name)
+        if tool.get("type") == "custom":
+            custom.add(alias)
+            tool = _downgrade_custom_tool(tool)
+        functions.append(dict(tool, name=alias))
+    by_name = {identity: alias for alias, identity in namespaces.items()}
+    for message in messages:
+        for call in message.get("tool_calls") or []:
+            fn = call["function"]
+            ns = fn.pop("namespace", None)
+            if ns:
+                # Tools can be removed between turns. Preserve the historical identity.
+                fn["name"] = by_name.get((ns, fn["name"]), "%s__%s" % (ns, fn["name"]))
+    if tool_choice == "none":
+        functions = []
+    elif isinstance(tool_choice, dict) and tool_choice.get("type") in ("function", "custom"):
+        name = tool_choice.get("name")
+        selected = by_name.get((tool_choice.get("namespace"), name), name)
+        functions = [tool for tool in functions if tool["name"] == selected]
+    return functions, namespaces, custom
+
+
 def responses_to_chat(payload):
     """Translate a Responses API request body into a Chat Completions body."""
     messages = []
@@ -8614,6 +8749,7 @@ def responses_to_chat(payload):
                     "function": {
                         "name": item.get("name") or "",
                         "arguments": item.get("arguments") or "{}",
+                        **({"namespace": item["namespace"]} if item.get("namespace") else {}),
                     },
                 }
                 if messages and messages[-1].get("role") == "assistant":
@@ -8643,6 +8779,7 @@ def responses_to_chat(payload):
                     "type": "function",
                     "function": {
                         "name": item.get("name") or "",
+                        **({"namespace": item["namespace"]} if item.get("namespace") else {}),
                         "arguments": json.dumps({"input": raw_input},
                                                 ensure_ascii=False),
                     },
@@ -8723,7 +8860,7 @@ def _responses_usage(u):
     }
 
 
-def chat_to_response(chat_obj, model, custom_names=None):
+def chat_to_response(chat_obj, model, custom_names=None, namespaces=None):
     """Fold a Chat Completions object into a Responses API response object.
 
     custom_names: the set of tool names the client declared as freeform.
@@ -8746,8 +8883,9 @@ def chat_to_response(chat_obj, model, custom_names=None):
     for tc in msg.get("tool_calls") or []:
         fn = tc.get("function") or {}
         call_id = tc.get("id") or _new_id("call_")
-        name = fn.get("name") or ""
-        if name and name in custom_names:
+        alias = fn.get("name") or ""
+        namespace, name = (namespaces or {}).get(alias, (None, alias))
+        if alias in custom_names:
             output.append({
                 "id": _new_id("ctc_"),
                 "type": "custom_tool_call",
@@ -8765,6 +8903,8 @@ def chat_to_response(chat_obj, model, custom_names=None):
                 "name": name,
                 "arguments": fn.get("arguments") or "{}",
             })
+        if namespace:
+            output[-1]["namespace"] = namespace
     # DeepSeek DSML 工具调用回退
     if not (msg.get("tool_calls")):
         dsml_calls, clean_t = parse_dsml_tool_calls(text)
@@ -8815,8 +8955,9 @@ def stream_responses_events(inner_lines, model, holder):
 
     inner_lines: 已解包的 "data: {chunk}" 行迭代器（iter_inner_sse 输出）。
     """
-    resp_id, msg_id, rs_id = _new_id("resp_"), _new_id("msg_"), _new_id("rs_")
-    created = int(time.time())
+    resp_id = holder.get("resp_id") or _new_id("resp_")
+    msg_id, rs_id = _new_id("msg_"), _new_id("rs_")
+    created = holder.setdefault("created_at", int(time.time()))
     # 上游重开后本生成器会被重建：若 seq 从 0 重来，客户端看到的
     # sequence_number 会回退。从 holder 恢复历史最大号，保证严格单调。
     seq = int(holder.get("seq") or 0) if isinstance(holder, dict) else 0
@@ -8832,6 +8973,7 @@ def stream_responses_events(inner_lines, model, holder):
     text_buffer = ""
     dsml_tool_calls = []
     custom_names = set(holder.get("custom_names") or ())
+    namespaces = holder.get("namespaces") or {}
 
     def resp_obj(status):
         obj = {
@@ -8879,8 +9021,9 @@ def stream_responses_events(inner_lines, model, holder):
                                 "annotations": []}]
         return item
 
-    yield ev("response.created", {"response": resp_obj("in_progress")})
-    yield ev("response.in_progress", {"response": resp_obj("in_progress")})
+    if not seq:  # A pre-output retry continues the same response.
+        yield ev("response.created", {"response": resp_obj("in_progress")})
+        yield ev("response.in_progress", {"response": resp_obj("in_progress")})
     for raw in inner_lines:
         data = strip_data_prefix(raw.decode("utf-8", "replace")
                                  if isinstance(raw, bytes) else raw)
@@ -8916,25 +9059,29 @@ def stream_responses_events(inner_lines, model, holder):
             for tc in delta.get("tool_calls") or []:
                 idx = tc.get("index", 0)
                 fn = tc.get("function") or {}
-                fn_name = fn.get("name") or ""
+                alias = fn.get("name") or ""
+                namespace, fn_name = namespaces.get(alias, (None, alias))
                 fn_args = fn.get("arguments") or ""
                 call_id = tc.get("id") or ""
                 if idx not in tool_calls_map:
                     out_idx = len(outputs)
                     outputs.append(None)
                     c_id = call_id or _new_id("call_")
-                    is_custom = bool(fn_name) and fn_name in custom_names
+                    is_custom = alias in custom_names
                     entry = {
                         "output_index": out_idx,
                         "id": c_id,
                         "name": fn_name,
-                        "arguments": fn_args,
+                        "arguments": "",
                         "custom": is_custom,
+                        "namespace": namespace,
                         "item_id": _new_id("ctc_" if is_custom else "fc_"),
                     }
                     tool_calls_map[idx] = entry
                     item = {"id": entry["item_id"], "status": "in_progress",
                             "call_id": c_id, "name": fn_name}
+                    if namespace:
+                        item["namespace"] = namespace
                     if is_custom:
                         item["type"] = "custom_tool_call"
                         item["input"] = ""
@@ -8947,23 +9094,16 @@ def stream_responses_events(inner_lines, model, holder):
                     entry = tool_calls_map[idx]
                     if fn_name and not entry["name"]:
                         entry["name"] = fn_name
-                        if fn_name in custom_names:
+                        entry["namespace"] = namespace
+                        if alias in custom_names:
                             entry["custom"] = True
-                    if fn_args:
-                        entry["arguments"] += fn_args
-                        if entry.get("custom"):
-                            yield ev("response.custom_tool_call_input.delta", {
-                                "output_index": entry["output_index"],
-                                "item_id": entry["item_id"],
-                                "call_id": entry["id"],
-                                "delta": fn_args,
-                            })
-                        else:
-                            yield ev("response.function_call_arguments.delta", {
-                                "output_index": entry["output_index"],
-                                "call_id": entry["id"],
-                                "delta": fn_args,
-                            })
+                if fn_args:
+                    entry["arguments"] += fn_args
+                    if not entry.get("custom"):
+                        yield ev("response.function_call_arguments.delta", {
+                            "output_index": entry["output_index"], "item_id": entry["item_id"],
+                            "call_id": entry["id"], "delta": fn_args,
+                        })
             piece = delta.get("content")
             if piece:
                 if msg_index is None:
@@ -9090,11 +9230,18 @@ def stream_responses_events(inner_lines, model, holder):
     for idx in sorted(tool_calls_map.keys()):
         entry = tool_calls_map[idx]
         if entry.get("custom"):
+            # The upstream fragments contain a JSON wrapper. Clients expect the raw text.
+            raw_input = _unwrap_custom_input(entry["arguments"])
+            if raw_input:
+                yield ev("response.custom_tool_call_input.delta", {
+                    "output_index": entry["output_index"], "item_id": entry["item_id"],
+                    "call_id": entry["id"], "delta": raw_input,
+                })
             yield ev("response.custom_tool_call_input.done", {
                 "output_index": entry["output_index"],
                 "item_id": entry["item_id"],
                 "call_id": entry["id"],
-                "input": _unwrap_custom_input(entry["arguments"]),
+                "input": raw_input,
             })
             fc_item = {
                 "id": entry["item_id"],
@@ -9102,12 +9249,12 @@ def stream_responses_events(inner_lines, model, holder):
                 "status": "completed",
                 "call_id": entry["id"],
                 "name": entry["name"],
-                "input": _unwrap_custom_input(entry["arguments"]),
+                "input": raw_input,
             }
         else:
             yield ev("response.function_call_arguments.done", {
-                "output_index": entry["output_index"],
-                "call_id": entry["id"],
+                "output_index": entry["output_index"], "item_id": entry["item_id"],
+                "name": entry["name"], "call_id": entry["id"],
                 "arguments": entry["arguments"],
             })
             fc_item = {
@@ -9118,6 +9265,8 @@ def stream_responses_events(inner_lines, model, holder):
                 "name": entry["name"],
                 "arguments": entry["arguments"],
             }
+        if entry.get("namespace"):
+            fc_item["namespace"] = entry["namespace"]
         outputs[entry["output_index"]] = fc_item
         yield ev("response.output_item.done",
                  {"output_index": entry["output_index"], "item": fc_item})
@@ -9208,13 +9357,13 @@ def stream_responses_events(inner_lines, model, holder):
                 "item": dict(fc_item, status="in_progress", arguments=""),
             })
             yield ev("response.function_call_arguments.delta", {
-                "output_index": out_idx,
+                "output_index": out_idx, "item_id": fc_item["id"],
                 "call_id": fc_item["call_id"],
                 "delta": fc_item["arguments"],
             })
             yield ev("response.function_call_arguments.done", {
-                "output_index": out_idx,
-                "call_id": fc_item["call_id"],
+                "output_index": out_idx, "item_id": fc_item["id"],
+                "name": fc_item["name"], "call_id": fc_item["call_id"],
                 "arguments": fc_item["arguments"],
             })
             yield ev("response.output_item.done",
@@ -9254,7 +9403,7 @@ def stream_responses_events(inner_lines, model, holder):
     final = resp_obj(status)
     if finish == "length":
         final["incomplete_details"] = {"reason": "max_output_tokens"}
-    yield ev("response.completed", {"response": final})
+    yield ev("response." + status, {"response": final})
 
 
 def _responses_failed_frame(holder, code, message):
@@ -10857,7 +11006,7 @@ class Handler(BaseHTTPRequestHandler):
         request_id = uuid.uuid4().hex
         try:
             result = trae_solo_chat(account, {**payload, "model": model})
-        except SoloImageError as exc:
+        except (SoloRequestError, SoloImageError) as exc:
             return self._error(400, str(exc), "invalid_request_error")
         except Exception as exc:
             record_error(model, 502, str(exc)[:200],
@@ -11590,13 +11739,28 @@ class Handler(BaseHTTPRequestHandler):
                 chat_req["model"], req_realm, _why = deg
                 model = chat_req["model"]
                 self.degraded_from = "%s -> %s (%s)" % (_orig, model, _why)
-            blocked = self._model_precheck(chat_req.get("model"), req_realm)
+            solo_key = _routed_solo_key(model)
+            aliases = (solo_key, *trae_catalog.aliases_for(solo_key, "cn")) if solo_key else ()
+            blocked = self._model_precheck(chat_req.get("model"), req_realm, aliases)
             if blocked:
                 _st = int(getattr(self, "_precheck_status", 400) or 400)
                 return self._error(_st, blocked,
                                    "quota_exceeded" if _st == 429
                                    else "invalid_request_error")
-            upstream, account, _ = open_upstream(
+            opener = open_upstream
+            if solo_key and req_realm == "cn":
+                if payload.get("previous_response_id"):
+                    return self._error(400, "SOLO Responses requires conversation history in input; "
+                                       "previous_response_id is unsupported", "invalid_request_error")
+                tools, namespaces, custom_names = _solo_response_tools(
+                    payload.get("tools"), chat_req["messages"], payload.get("tool_choice"))
+                chat_req["tools"] = tools
+                holder.update(namespaces=namespaces, custom_names=custom_names,
+                              allowed_names=_tool_names_from_payload(chat_req))
+                normalize_tools(chat_req)
+                holder["solo_model"] = solo_key
+                opener = partial(open_upstream, solo_model=solo_key)
+            upstream, account, _ = opener(
                 chat_req, session_key=session_key, target_realm=req_realm,
                 usage_ctx=usage_ctx)
             # #26：记录实际出口（自动路由后可能与 req_realm 不同）→ 响应头可见
@@ -11605,6 +11769,12 @@ class Handler(BaseHTTPRequestHandler):
             holder["account"] = account
         except TerminalProviderError as exc:
             return self._terminal_provider_error(exc, model, t_start)
+        except (SoloRequestError, SoloImageError) as exc:
+            return self._error(400, str(exc), "invalid_request_error")
+        except UpstreamStatus as exc:
+            status = _to_int_status(exc.status)
+            record_error(model, status, exc.detail, elapsed_ms=int((time.time() - t_start) * 1000))
+            return self._error(status, exc.detail, "invalid_request_error" if status == 400 else "upstream_error")
         except QuotaBlocked as exc:
             record_error(model, 429, exc.message[:200],
                          elapsed_ms=int((time.time() - t_start) * 1000))
@@ -11664,7 +11834,7 @@ class Handler(BaseHTTPRequestHandler):
                                     iter_inner_sse(cur, holder=holder),
                                     self._sse_write))
                             for frame in stream_responses_events(inner, model, holder):
-                                if first_ms is None:
+                                if first_ms is None and consumed["n"]:
                                     first_ms = int((time.time() - t_start) * 1000)
                                 self._sse_write(clean_responses_frame(frame))
                             break
@@ -11698,7 +11868,7 @@ class Handler(BaseHTTPRequestHandler):
                                     # 必须用转换后的 chat 请求体重开：原始
                                     # Responses 体的会话在 input 字段里，而
                                     # build_trae_body 只读 messages -> 空会话。
-                                    cur2, account, _ = open_upstream(
+                                    cur2, account, _ = opener(
                                         chat_req, session_key=session_key,
                                         target_realm=req_realm,
                                         usage_ctx=usage_ctx)
@@ -11718,6 +11888,9 @@ class Handler(BaseHTTPRequestHandler):
                                 cur = cur2
                                 continue
                             pump_exc = exc
+                            break
+                        except (TimeoutError, OSError, http.client.HTTPException) as exc:
+                            pump_exc = UpstreamStatus(502, "upstream stream interrupted: %s" % exc)
                             break
                 finally:
                     if cur is not upstream:
@@ -11756,7 +11929,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 chat_obj, account = aggregate_with_envelope_retry(
                     upstream, chat_req, session_key, req_realm, model,
-                    holder, account)
+                    holder, account, opener=opener)
             except TerminalProviderError as exc:
                 return self._terminal_provider_error(exc, model, t_start)
             except UpstreamStatus as exc:
@@ -11771,7 +11944,7 @@ class Handler(BaseHTTPRequestHandler):
                              elapsed_ms=int((time.time() - t_start) * 1000))
                 return self._error(502, "upstream stream error: %s" % exc)
             wall = int((time.time() - t_start) * 1000)
-            result = chat_to_response(chat_obj, model, custom_names)
+            result = chat_to_response(chat_obj, model, custom_names, holder.get("namespaces"))
             record_usage(model, chat_obj.get("usage"), stream=False,
                          elapsed_ms=wall, fp=fp, account=account.uid,
                          effort=usage_ctx.get("effort"),
@@ -12008,7 +12181,7 @@ class Handler(BaseHTTPRequestHandler):
         if _qoder_key is not None:
             return self._handle_qoder_chat(payload, _qoder_key)
         model_name = str(payload.get("model") or "")
-        if model_name in SOLO_AGENT_MODELS or _solo_agent_only_key(model_name):
+        if _routed_solo_key(model_name):
             return self._handle_agent_solo(payload)
         normalize_tool_choice(payload)
         normalize_tools(payload)
