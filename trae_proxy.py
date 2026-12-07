@@ -88,7 +88,7 @@ except Exception:                           # ImportError / 语法错误都回�
 
 TRAE_CLIENT_SOURCE = "trae_client" if _trae_client is not None else "embedded"
 
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 
 SOLO_MODEL_ALIASES = {
     "Seed-Code": "Doubao-Seed-Code",
@@ -6409,6 +6409,8 @@ def trae_solo_chat(account, payload, timeout=180):
                 usage = counts
             if reason:
                 finish = reason
+    except TerminalProviderError:
+        raise
     except UpstreamStatus as exc:
         raise RuntimeError(exc.detail) from exc
     finally:
@@ -9791,7 +9793,8 @@ class Handler(BaseHTTPRequestHandler):
         bound = self._key_realm()
         if bound:
             return bound
-        header = self.headers.get("X-Realm")
+        headers = getattr(self, "headers", None)
+        header = headers.get("X-Realm") if headers is not None else None
         if header:
             return header
         try:
@@ -10983,20 +10986,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_agent_solo(self, payload):
         model = str(payload.get("model") or "deepseek-v4.1-flash")
-        agent_model = _solo_agent_only_key(model)
-        aliases = ()
-        if agent_model:
-            names = (agent_model, *trae_catalog.aliases_for(agent_model, "cn"))
-            aliases = tuple(name for name in dict.fromkeys(names) if name != model)
-        # Agent-only models are CN-only; respect an explicit or key-bound realm.
-        realm = self._request_realm() if agent_model else None
-        blocked = self._model_precheck(model, trae_realm(realm or "cn"), aliases=aliases)
+        # SOLO is a CN transport: every SOLO model is CN-only, not just the two
+        # agent-only ones. Honor an explicit/key-bound realm consistently with
+        # the raw Chat path and /v1/responses instead of silently using CN.
+        solo_key = _routed_solo_key(model)
+        names = [solo_key] if solo_key else []
+        if solo_key:
+            names.extend(trae_catalog.aliases_for(solo_key, "cn"))
+        aliases = tuple(name for name in dict.fromkeys(names) if name and name != model)
+        realm = self._effective_realm(model)
+        blocked = self._model_precheck(model, trae_realm(realm), aliases=aliases)
         if blocked:
             return self._error(getattr(self, "_precheck_status", 400), blocked, "invalid_request_error")
         try:
             enforce_model_context(payload, model, "cn")
-            if agent_model and agent_model != model:
-                enforce_model_context(payload, agent_model, "cn")
+            if solo_key and solo_key != model:
+                enforce_model_context(payload, solo_key, "cn")
         except UpstreamStatus as exc:
             return self._error(exc.status, exc.detail, "invalid_request_error")
         account = POOL.pick(realm="cn") if POOL else None
@@ -11008,6 +11013,14 @@ class Handler(BaseHTTPRequestHandler):
             result = trae_solo_chat(account, {**payload, "model": model})
         except (SoloRequestError, SoloImageError) as exc:
             return self._error(400, str(exc), "invalid_request_error")
+        except TerminalProviderError as exc:
+            # 4008 quota / 4015/4019 risk keep their business code and HTTP class
+            # instead of being flattened into a generic 502.
+            record_error(model, exc.status, exc.detail,
+                         elapsed_ms=int((time.monotonic()-started)*1000))
+            msg, kind = _upstream_status_message(exc)
+            return self._json(exc.status, {"error": {
+                "message": msg, "type": kind, "code": exc.provider_code}})
         except Exception as exc:
             record_error(model, 502, str(exc)[:200],
                          elapsed_ms=int((time.monotonic()-started)*1000))

@@ -268,14 +268,37 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
         self.assertEqual(self.requests, [])
 
     def test_intl_realm_binding_stops_cn_transport(self):
+        # Every SOLO model is CN-only, not just the agent-only pair.
         self.entry["realm"] = "intl"
         for path in ("/v1/chat/completions", "/v1/agent/chat", "/v1/responses"):
-            with self.subTest(path=path):
-                status, body = self.post(path, "Qwen3.8-Flash-solo")
-                self.assertEqual(status, 400, body)
-                self.assertIn("国内版", body)
+            for model in ("Qwen3.8-Flash-solo", "GLM-5.3", "glm-5.3"):
+                with self.subTest(path=path, model=model):
+                    status, body = self.post(path, model)
+                    self.assertEqual(status, 400, body)
+                    self.assertIn("国内版", body)
         self.pool.pick.assert_not_called()
         self.assertEqual(self.requests, [])
+
+    def test_provider_business_codes_keep_their_http_class(self):
+        for code, status, kind in ((4008, 429, "quota_exceeded"),
+                                   (4015, 403, "risk_control"),
+                                   (4019, 403, "risk_control")):
+            with self.subTest(code=code):
+                for path in ("/v1/chat/completions", "/v1/agent/chat"):
+                    self.frames = solo_frames({"code": code, "message": "fixture refusal"})
+                    before = len(self.requests)
+                    status_code, body = self.post(path, "GLM-5.3")
+                    self.assertEqual(status_code, status, body)
+                    error = json.loads(body)["error"]
+                    self.assertEqual((error["code"], error["type"]), (code, kind))
+                    self.assertNotIn("fixture refusal", json.dumps(error))
+                    self.assertEqual(len(self.requests), before + 1)
+                    self.assertEqual(self.http_closed(), True)
+        P.record_usage.assert_not_called()
+        self.raw.assert_not_called()
+
+    def http_closed(self):
+        return all(response.closed for response in self.responses)
 
 
 def solo_frames(*objects):
