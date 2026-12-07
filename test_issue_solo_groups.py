@@ -155,11 +155,11 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
-    def post(self, path, model, stream=False, **fields):
+    def post(self, path, model, stream=False, headers=None, **fields):
         conn = http.client.HTTPConnection(*self.server.server_address, timeout=5)
         try:
             body = json.dumps({"model": model, "messages": MESSAGES, "stream": stream, **fields})
-            conn.request("POST", path, body, {"Content-Type": "application/json"})
+            conn.request("POST", path, body, {"Content-Type": "application/json", **(headers or {})})
             with conn.getresponse() as response:
                 return response.status, response.read().decode("utf-8")
         finally:
@@ -193,6 +193,37 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
         self.assertEqual(message["delta"]["content"], "fixture reply")
         self.assertEqual(finish["finish_reason"], "stop")
         self.assert_request(QWEN, AGENT)
+
+    def test_explicit_solo_session_sticks_per_key_and_falls_back(self):
+        with mock.patch.object(P.trae_accounts, "_ACTIVE_POOL", None):
+            pool = P.trae_accounts.AccountPool(P.ACCOUNTS_DIR)
+        first, second = (
+            P.trae_accounts.Account({**vars(ACCOUNT), "uid": uid, "expired_at": time.time() + 3600},
+                                    directory=pool.dir)
+            for uid in ("fixture-one", "fixture-two")
+        )
+        pool.accounts = [first, second]
+
+        def picked(path, **kwargs):
+            status, body = self.post(path, "GLM-5.3", **kwargs)
+            self.assertEqual(status, 200, body)
+            return P.record_usage.call_args.kwargs["account"]
+
+        chat, agent = "/v1/chat/completions", "/v1/agent/chat"
+        sid = "fixture-session"
+        with mock.patch.object(P, "POOL", pool):
+            self.entry["id"] = "fixture-key-a"
+            self.assertEqual(picked(chat, metadata="ignored"), first.uid)
+            self.assertEqual(picked(agent), second.uid)
+            self.assertEqual(picked(chat, headers={"X-Session-Id": sid}), first.uid)
+            self.assertEqual(picked(agent, session_id=sid), first.uid)
+            self.entry["id"] = "fixture-key-b"
+            self.assertEqual(picked(agent, session_id=sid), second.uid)
+            self.entry["id"] = "fixture-key-a"
+            first.cooldown_until = time.time() + 60
+            self.assertEqual(picked(chat, session_id=sid), second.uid)
+            first.cooldown_until = 0
+            self.assertEqual(picked(agent, metadata={"conversation_id": sid}), second.uid)
 
     def test_other_raw_chat_aliases_are_unchanged(self):
         for model in ("glm53", "glm-5.3-solo"):

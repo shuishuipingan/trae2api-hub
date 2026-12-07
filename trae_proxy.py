@@ -6305,12 +6305,32 @@ def _open_solo_chat(account, body_bytes, timeout):
     return urllib.request.urlopen(req, timeout=timeout)
 
 
+def _solo_cached_tokens(event):
+    """Return the reported cache count, or None if no valid count was provided."""
+    for source in (event, event.get("completion_tokens_details"),
+                   event.get("prompt_tokens_details")):
+        if not isinstance(source, dict):
+            continue
+        for key in ("prompt_cache_hit_tokens", "cache_read_input_tokens", "cached_tokens"):
+            raw = source.get(key)
+            if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+                continue
+            try:
+                count = int(raw)
+            except ValueError:
+                continue
+            if count >= 0:
+                return count
+    return None
+
+
 def _solo_deltas(resp):
     """Yield (chat delta, finish reason, usage). Release calls only after validation."""
     has_text = False
     tool_slots = {}
     finish_reason = None
     usage = None
+    cached_tokens = None
     for raw_line in resp:
         line = raw_line.decode("utf-8", "replace").strip()
         if line.startswith("data:") and line[5:].strip() == "[DONE]":
@@ -6355,6 +6375,9 @@ def _solo_deltas(resp):
                     slot["arguments"] += fragment
         if event.get("finish_reason"):
             finish_reason = str(event["finish_reason"])
+        reported_cache = _solo_cached_tokens(event)
+        if reported_cache is not None:
+            cached_tokens = reported_cache
         if "prompt_tokens" in event:
             try:
                 usage = {key: int(event.get(key) or 0) for key in
@@ -6377,6 +6400,8 @@ def _solo_deltas(resp):
     elif not has_text:
         raise UpstreamStatus(502, "solo returned empty content")
     if usage is not None:
+        if cached_tokens is not None:
+            usage["prompt_tokens_details"] = {"cached_tokens": cached_tokens}
         yield None, None, usage
     yield {}, finish_reason, None
 
@@ -7376,6 +7401,7 @@ def realm_model_throttled(realm, model):
 
 
 def extract_session_key(headers, payload):
+    metadata = payload.get("metadata")
     key = (
         headers.get("X-Conversation-Id") or
         headers.get("Conversation-Id") or
@@ -7383,7 +7409,7 @@ def extract_session_key(headers, payload):
         headers.get("Session-Id") or
         payload.get("conversation_id") or
         payload.get("session_id") or
-        (payload.get("metadata") or {}).get("conversation_id")
+        (metadata.get("conversation_id") if isinstance(metadata, dict) else None)
     )
     if key:
         return str(key).strip()
@@ -11004,7 +11030,10 @@ class Handler(BaseHTTPRequestHandler):
                 enforce_model_context(payload, solo_key, "cn")
         except UpstreamStatus as exc:
             return self._error(exc.status, exc.detail, "invalid_request_error")
-        account = POOL.pick(realm="cn") if POOL else None
+        session_key = extract_session_key(getattr(self, "headers", {}), payload)
+        if session_key:
+            session_key = ("solo", self._key_id_for_usage(), session_key)
+        account = POOL.pick(realm="cn", session_key=session_key) if POOL else None
         if not account:
             return self._error(503, "no CN account available", "server_error")
         started = time.monotonic()
