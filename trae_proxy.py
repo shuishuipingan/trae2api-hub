@@ -460,6 +460,48 @@ def port_owner_hint(port):
     return cmds
 
 
+GATEWAY_SERVICE = "trae2api-hub"
+
+
+def gateway_health_state(payload):
+    """Classify a /health JSON body: only this gateway is "self".
+
+    Other local proxies (wb-proxy, mimo-api-proxy, ...) also answer /health
+    with an accounts counter, so presence of that field must not be treated
+    as proof that this gateway is already running.
+    """
+    if not isinstance(payload, dict):
+        return "foreign"
+    if payload.get("service") != GATEWAY_SERVICE:
+        return "foreign"
+    if type(payload.get("accounts")) is not int:
+        return "foreign"
+    return "self"
+
+
+def probe_existing_gateway(host, port, timeout=2):
+    """Return (state, payload) for the port: self, foreign or absent.
+
+    Any HTTP response (even an error from another proxy) means the port is
+    occupied; only a refused or timed-out connection leaves it to bind().
+    """
+    probe_host = "127.0.0.1" if not host or host == "0.0.0.0" else host
+    try:
+        with urllib.request.urlopen(
+                "http://%s:%d/health" % (probe_host, port), timeout=timeout) as probe:
+            raw = probe.read(64 * 1024)
+            server = probe.headers.get("Server") or ""
+            payload = json.loads(raw.decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        return "foreign", {"service": "HTTP %s" % exc.code}
+    except (urllib.error.URLError, OSError, ValueError):
+        return "absent", None
+    state = gateway_health_state(payload)
+    if state == "foreign" and isinstance(payload, dict) and not payload.get("service"):
+        payload = dict(payload, service=server or "an unknown HTTP service")
+    return state, payload
+
+
 # ---------------------------------------------------------------------------
 # Trae 双区出口（PROTOCOL.md §一 / §二）
 #
@@ -12238,36 +12280,26 @@ def main():
         USAGE_SUMMARY = os.path.join(USAGE_DIR, "usage-summary.json")
 
     # 拒绝启动第二份：Windows 上 SO_REUSEADDR 会让两个 socket 绑同一端口，
-    # 连接被静默分流，极难诊断。
-    try:
-        probe = urllib.request.urlopen(
-            "http://%s:%d/health"
-            % ("127.0.0.1" if args.host == "0.0.0.0" else args.host, args.port),
-            timeout=2)
-        existing = json.loads(probe.read().decode("utf-8"))
-    except Exception:
-        existing = None   # 没人应答 /health —— 让下面的 bind 决定
-    if isinstance(existing, dict):
-        # 只有我们的 /health 带账号池字段（"accounts"）。其它服务可能占用
-        # 同端口也应答 /health JSON（例如 wb-proxy / mimo-api-proxy）。
-        foreign = existing.get("service") not in (None, "trae2api-hub") \
-            or "accounts" not in existing
-        if foreign:
-            who = existing.get("service") or "an unknown HTTP service"
-            print()
-            print("  [ERROR] port %d is already taken by another program: %s"
-                  % (args.port, who))
-            print("          trae2api itself is NOT running - nothing was "
-                  "started.")
-            print()
-            print("  Fix: start trae2api-hub on a different port, e.g.")
-            print("          %s %d" % (START_SCRIPT, args.port + 1))
-            print("          python trae_proxy.py --port %d" % (args.port + 1))
-            print()
-            for cmd in port_owner_hint(args.port):
-                print("  Check who owns the port:  %s" % cmd)
-            print()
-            raise SystemExit(1)
+    # 连接被静默分流，极难诊断。探测只认本网关的 /health：同机其它反代
+    # （wb-proxy / mimo-api-proxy）也带 accounts 字段，不能当作“已在运行”。
+    state, existing = probe_existing_gateway(args.host, args.port)
+    if state == "foreign":
+        existing = existing or {}
+        who = existing.get("service") or "an unknown HTTP service"
+        print()
+        print("  [ERROR] port %d is already taken by another program: %s"
+              % (args.port, who))
+        print("          trae2api itself is NOT running - nothing was started.")
+        print()
+        print("  Fix: stop that program, or start trae2api-hub elsewhere:")
+        print("          %s %d" % (START_SCRIPT, args.port + 1))
+        print("          python trae_proxy.py --port %d" % (args.port + 1))
+        print()
+        for cmd in port_owner_hint(args.port):
+            print("  Check who owns the port:  %s" % cmd)
+        print()
+        raise SystemExit(1)
+    if state == "self":
         print()
         print("  [已有一个反代在 %d 端口运行，无需重复启动]" % args.port)
         print("  账号: %s @ %s" % (existing.get("uid", "?"),
