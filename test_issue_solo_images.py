@@ -46,7 +46,7 @@ class SoloImages(unittest.TestCase):
                     outbound = json.loads(self.http.requests[-1].data)
                     self.assertEqual(outbound["function"], group)
                     self.assertEqual(outbound["messages"], [{"role": "user", "content": content}])
-                    self.assertTrue(self.http.responses[-1].closed)
+                    self.assertTrue(fixture.wait_closed(self.http.responses[-1]))
 
     def assert_rejected(self, content, **kwargs):
         status, body = self.post(content, **kwargs)

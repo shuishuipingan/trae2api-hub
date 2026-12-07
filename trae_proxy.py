@@ -6288,8 +6288,13 @@ def _solo_deltas(resp):
         if event.get("finish_reason"):
             finish_reason = str(event["finish_reason"])
         if "prompt_tokens" in event:
-            usage = {key: int(event.get(key) or 0) for key in
-                     ("prompt_tokens", "completion_tokens", "total_tokens")}
+            try:
+                usage = {key: int(event.get(key) or 0) for key in
+                         ("prompt_tokens", "completion_tokens", "total_tokens")}
+            except (TypeError, ValueError):
+                # 用量字段畸形只影响记账（记为 usage_missing），不能把已经
+                # 生成好的正文变成半截断流。
+                usage = None
     if not finish_reason:
         raise UpstreamStatus(502, "SOLO stream ended before a finish reason or [DONE]")
     if tool_slots:
@@ -8158,7 +8163,7 @@ def iter_inner_sse(resp, holder=None, allowed_names=None):
                 if usage is not None:
                     holder["usage"] = usage
                 yield frame(delta, finish, usage)
-        except (OSError, http.client.HTTPException, ValueError) as exc:
+        except (OSError, http.client.HTTPException, ValueError, TypeError) as exc:
             # A socket reset on the provider side still needs a terminal event downstream.
             raise UpstreamStatus(502, "SOLO stream interrupted: %s" % exc) from exc
         return

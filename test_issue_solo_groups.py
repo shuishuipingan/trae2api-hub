@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -30,6 +31,24 @@ MESSAGES = [{"role": "user", "content": "hi"}]
 USAGE = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
 ACCOUNT = SimpleNamespace(realm="cn", uid="fixture-uid", token="fixture-token",
                           extra={"device_id": "fixture-device", "machine_id": "fixture-machine"})
+
+
+def wait_closed(response, timeout=2.0):
+    """Wait for the handler thread to close an upstream fixture response.
+
+    The handler closes the upstream right after the client body is written, so
+    a client that already read the last byte can observe `.closed` first. The
+    assertion stays strict (the upstream must always be closed); only the
+    observation is bounded instead of racing the server thread.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if response.closed:
+            return True
+        time.sleep(0.005)
+    return response.closed
+
+
 SUCCESS = (
     b'event:progress_notice\n'
     b'data:{"response":"fixture "}\n'
@@ -62,7 +81,7 @@ class _TransportFixture:
         self.assertEqual((body["function"], body["model"], body["config_name"]),
                          (function, key, key))
         self.assertTrue(body["stream"])
-        self.assertTrue(self.responses[-1].closed)
+        self.assertTrue(wait_closed(self.responses[-1]))
 
 
 class SoloTransport(_TransportFixture, unittest.TestCase):
@@ -310,7 +329,7 @@ class SoloResponses(unittest.TestCase):
             finally:
                 release.set()
                 conn.close()
-        self.assertTrue(upstream.closed)
+        self.assertTrue(wait_closed(upstream))
 
     def test_function_and_freeform_tools_round_trip_with_names_and_ids(self):
         raw_input = "hello\n世界"
@@ -363,6 +382,17 @@ class SoloResponses(unittest.TestCase):
                                  [("read", "fn-1"), ("editor__write", "custom-1")])
                 self.assertEqual(json.loads(messages[1]["tool_calls"][1]["function_call"]["arguments"]), {"input": raw_input})
 
+    def test_malformed_usage_frame_still_terminates_the_stream(self):
+        self.http.frames = solo_frames(
+            {"response": "ok", "prompt_tokens": {"bad": 1},
+             "completion_tokens": 2, "total_tokens": 3, "finish_reason": "stop"})
+        status, body = self.post(stream=True, input="hi")
+        self.assertEqual(status, 200, body)
+        events = response_events(body)
+        self.assertEqual(events[-1]["type"], "response.completed")
+        self.assertEqual(events[-1]["response"]["output_text"], "ok")
+        self.assertNotIn("usage", events[-1]["response"])
+
     def test_partial_streams_fail_once_without_executable_tools(self):
         for tail in (({"code": 4001, "message": "provider error"},), (),
                      ({"tool_calls": [{"function_call": {"name": "read", "arguments": '{"n":'}}]}, {"finish_reason": "stop"}),
@@ -379,7 +409,7 @@ class SoloResponses(unittest.TestCase):
                 self.assertEqual([e["sequence_number"] for e in events], list(range(1, len(events) + 1)))
                 self.assertFalse(any(e.get("item", {}).get("type") in ("function_call", "custom_tool_call") for e in events))
                 self.assertEqual(len(self.http.requests), before + 1)
-                self.assertTrue(self.http.responses[-1].closed)
+                self.assertTrue(wait_closed(self.http.responses[-1]))
         P.record_usage.assert_not_called()
 
     def test_retry_before_output_keeps_solo_transport_and_response_id(self):
@@ -391,7 +421,8 @@ class SoloResponses(unittest.TestCase):
                 status, body = self.post(input="retry", stream=stream)
                 self.assertEqual(status, 200, body)
                 self.assertEqual([call.args[0].full_url for call in opened.call_args_list], [ENDPOINT, ENDPOINT])
-                self.assertTrue(first.closed and second.closed)
+                self.assertTrue(wait_closed(first))
+                self.assertTrue(wait_closed(second))
                 if stream:
                     events = response_events(body)
                     starts = [e["response"]["id"] for e in events if e["type"] == "response.created"]
