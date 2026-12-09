@@ -186,12 +186,12 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
         self.assertEqual(status, 200, body)
         chunks = [line.removeprefix("data: ") for line in body.splitlines() if line.startswith("data: ")]
         self.assertEqual(chunks[-1], "[DONE]")
-        message, finish, usage = map(json.loads, chunks[:-1])
-        message, finish = message["choices"][0], finish["choices"][0]
-        self.assertEqual(usage["choices"], [])
+        frames = list(map(json.loads, chunks[:-1]))
+        choices = [f["choices"][0] for f in frames if f.get("choices")]
+        usage = next(f for f in frames if f.get("usage"))
         self.assertEqual(usage["usage"], USAGE)
-        self.assertEqual(message["delta"]["content"], "fixture reply")
-        self.assertEqual(finish["finish_reason"], "stop")
+        self.assertEqual("".join(c["delta"].get("content", "") for c in choices), "fixture reply")
+        self.assertEqual(choices[-1]["finish_reason"], "stop")
         self.assert_request(QWEN, AGENT)
 
     def test_other_raw_chat_aliases_are_unchanged(self):

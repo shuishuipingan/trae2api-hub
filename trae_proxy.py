@@ -11009,6 +11009,52 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(503, "no CN account available", "server_error")
         started = time.monotonic()
         request_id = uuid.uuid4().hex
+        if payload.get("stream") and self.path.split("?", 1)[0] in (
+                "/v1/chat/completions", "/chat/completions"):
+            try:
+                trae_accounts.ensure_personal_account(account)
+                body = json.dumps(_solo_body(payload, solo_key or model),
+                                  ensure_ascii=False).encode("utf-8")
+                upstream = _open_solo_chat(account, body, 180)
+            except (SoloRequestError, SoloImageError) as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+            except Exception as exc:
+                record_error(model, 502, str(exc)[:200],
+                             elapsed_ms=int((time.monotonic()-started)*1000))
+                return self._error(502, "Trae SOLO upstream failed: %s" % exc,
+                                   "upstream_error")
+            holder = {"requested_model": model, "solo_model": solo_key or model}
+            begun = False
+            try:
+                self._sse_begin()
+                begun = True
+                frames = iter_inner_sse(upstream, holder=holder)
+                for frame in sse_with_heartbeat(frames, self._sse_write):
+                    self._sse_write(frame)
+                self._sse_write(b"data: [DONE]\n\n")
+                record_usage(model, holder.get("usage"), stream=True,
+                             elapsed_ms=int((time.monotonic()-started)*1000),
+                             account=account.uid, key_id=self._key_id_for_usage(),
+                             fp=prompt_fingerprint(payload.get("messages")),
+                             request_id=request_id)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+            except Exception as exc:
+                status = getattr(exc, "status", 502)
+                detail = getattr(exc, "detail", str(exc))
+                record_error(model, status, str(detail)[:200],
+                             elapsed_ms=int((time.monotonic()-started)*1000))
+                try:
+                    self._sse_write(("data: " + json.dumps({"error": {
+                        "message": str(detail), "type": "upstream_error",
+                        "code": status}}, ensure_ascii=False) + "\n\n").encode("utf-8"))
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    self.close_connection = True
+            finally:
+                upstream.close()
+                if begun and not self.close_connection:
+                    self._sse_end()
+            return
         try:
             result = trae_solo_chat(account, {**payload, "model": model})
         except (SoloRequestError, SoloImageError) as exc:
