@@ -11028,7 +11028,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 self._sse_begin()
                 begun = True
-                for frame in iter_inner_sse(upstream, holder=holder):
+                frames = iter_inner_sse(upstream, holder=holder)
+                for frame in sse_with_heartbeat(frames, self._sse_write):
                     self._sse_write(frame)
                 self._sse_write(b"data: [DONE]\n\n")
                 record_usage(model, holder.get("usage"), stream=True,
