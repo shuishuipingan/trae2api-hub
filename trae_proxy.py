@@ -820,24 +820,13 @@ def usage_fields(usage):
                     "usage_source": "missing"}
     details = usage.get("completion_tokens_details")
     details = details if isinstance(details, dict) else {}
-    prompt_details = usage.get("prompt_tokens_details")
-    prompt_details = prompt_details if isinstance(prompt_details, dict) else {}
-    # cache 字段「有没有报」与「报了多少」必须分开：只取有键且非 None 的。
-    cached, cached_reported = 0, False
-    for source in (usage, details, prompt_details):
-        for key in ("prompt_cache_hit_tokens", "cache_read_input_tokens",
-                    "cached_tokens"):
-            if key in source and source.get(key) is not None:
-                cached = _usage_int(source.get(key))
-                cached_reported = True
-                break
-        if cached_reported:
-            break
+    cached = trae_anthropic.cache_read_tokens(usage)
+    cached_reported = cached is not None
     fields = {
         "prompt_tokens": _usage_int(usage.get("prompt_tokens")),
         "completion_tokens": _usage_int(usage.get("completion_tokens")),
         "reasoning_tokens": _usage_int(details.get("reasoning_tokens")),
-        "cached_tokens": cached,
+        "cached_tokens": cached or 0,
         "total_tokens": _usage_int(usage.get("total_tokens")),
         # issue #22：上游给的是**复数 credits**；保留单数兜底。
         "credit": usage.get("credits") or usage.get("credit") or 0,
@@ -6799,19 +6788,22 @@ def trae_usage_to_openai(usage):
     prompt = _i(u.get("prompt_tokens"))
     completion = _i(u.get("completion_tokens"))
     total = _i(u.get("total_tokens")) or (prompt + completion)
-    cache_read = _i(u.get("cache_read_input_tokens"))
+    cache_read = trae_anthropic.cache_read_tokens(u)
     cache_write = _i(u.get("cache_creation_input_tokens"))
     reasoning = _i(u.get("reasoning_tokens"))
     out = {
         "prompt_tokens": prompt,
         "completion_tokens": completion,
         "total_tokens": total,
-        "prompt_tokens_details": {"cached_tokens": cache_read},
         "completion_tokens_details": {"reasoning_tokens": reasoning},
         # 面板/记账直接可用的 Trae 原生口径
-        "cache_read_input_tokens": cache_read,
         "cache_creation_input_tokens": cache_write,
     }
+    if cache_read is not None:
+        details = u.get("prompt_tokens_details")
+        out["prompt_tokens_details"] = dict(details) if isinstance(details, dict) else {}
+        out["prompt_tokens_details"]["cached_tokens"] = cache_read
+        out["cache_read_input_tokens"] = cache_read
     for k, v in u.items():
         out.setdefault(k, v)
     return out
@@ -8848,12 +8840,10 @@ def _responses_usage(u):
     if not u:
         return None
     det = u.get("completion_tokens_details") or {}
-    pdet = u.get("prompt_tokens_details") or {}
     return {
         "input_tokens": u.get("prompt_tokens") or 0,
         "input_tokens_details": {
-            "cached_tokens": u.get("prompt_cache_hit_tokens")
-            or det.get("cached_tokens") or pdet.get("cached_tokens") or 0,
+            "cached_tokens": trae_anthropic.cache_read_tokens(u) or 0,
         },
         "output_tokens": u.get("completion_tokens") or 0,
         "output_tokens_details": {

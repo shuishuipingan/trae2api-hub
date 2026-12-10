@@ -368,6 +368,20 @@ def validate_request(payload):
 # ---------------------------------------------------------------------------
 # 用量与出站（设计文档 §3.2 / §4.1 / §4.3）
 # ---------------------------------------------------------------------------
+def cache_read_tokens(u):
+    """Return the reported cache-read count, or None if it was not supplied."""
+    for source in (u, u.get("prompt_tokens_details"), u.get("input_tokens_details"),
+                   u.get("completion_tokens_details")):
+        if not isinstance(source, dict):
+            continue
+        for key in ("prompt_cache_hit_tokens", "cache_read_input_tokens", "cached_tokens"):
+            try:
+                return max(0, int(source[key]))
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+    return None
+
+
 def chat_usage_to_anthropic(usage):
     """chat usage -> Anthropic usage（§4.1）。
 
@@ -378,16 +392,13 @@ def chat_usage_to_anthropic(usage):
     u = usage if isinstance(usage, dict) else {}
     details = u.get("completion_tokens_details")
     details = details if isinstance(details, dict) else {}
-    pdet = u.get("prompt_tokens_details")
-    pdet = pdet if isinstance(pdet, dict) else {}
     def _int(v):
         try:
             return int(v or 0)
         except (TypeError, ValueError):
             return 0
     prompt = max(0, _int(u.get("prompt_tokens")))
-    cached = _int(u.get("prompt_cache_hit_tokens")) or _int(
-        details.get("cached_tokens")) or _int(pdet.get("cached_tokens"))
+    cached = cache_read_tokens(u) or 0
     cached = max(0, min(cached, prompt))
     return {
         "input_tokens": max(0, prompt - cached),
