@@ -464,19 +464,28 @@ def _apply_codex(paths, ctx):
 
 
 def _apply_opencode(paths, ctx):
+    """Register the gateway as an OpenCode provider.
+
+    OpenCode expects ``provider.<id>.models`` to be an **object keyed by model
+    id** (``{"<id>": {"name": ..., "limit": {...}}}``). The previous array form
+    was ignored by OpenCode, so the one-click configuration had no effect.
+    """
     path = paths["config"]
     data = _load_json(path, "opencode config")
-    models = []
+    models = {}
     for entry in ctx.get("models") or []:
         mid = entry.get("id")
         if not mid:
             continue
-        item = {"id": mid, "name": mid}
+        item = {"name": entry.get("name") or mid}
+        limit = {}
         if entry.get("context_window"):
-            item["contextWindow"] = entry["context_window"]
+            limit["context"] = int(entry["context_window"])
         if entry.get("max_output"):
-            item["limit"] = entry["max_output"]
-        models.append(item)
+            limit["output"] = int(entry["max_output"])
+        if limit:
+            item["limit"] = limit
+        models[str(mid)] = item
     provider = {
         "npm": "@ai-sdk/openai-compatible",
         "name": PROVIDER_NAME,

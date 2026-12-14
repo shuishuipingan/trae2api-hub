@@ -251,6 +251,10 @@ def pacing_view(pacing):
     return view
 
 
+#: Fastest safe spacing between two check-in claims from one egress (issue #31).
+MIN_LEGACY_CHECKIN_GAP = 25.0
+
+
 def resolve_manual_checkin_pacing(gap=None, inter_gap=None, interval=None,
                                   jitter=None, pacing=None):
     """手动批量签到的节流解析（与调度器后台的保守默认分开）。
@@ -287,9 +291,16 @@ def resolve_manual_checkin_pacing(gap=None, inter_gap=None, interval=None,
             value = max(0.0, min(MAX_PACING_SECONDS, float(legacy)))
         except (TypeError, ValueError):
             value = 0.0
+        source = "legacy_gap"
+        if value < MIN_LEGACY_CHECKIN_GAP:
+            # Upstream silently drops same-egress claims fired seconds apart and
+            # the account then loses its daily credit (issue #31). The legacy
+            # 1s gap is clamped to a safe floor instead of trusting the caller.
+            value = MIN_LEGACY_CHECKIN_GAP
+            source = "legacy_gap_clamped"
         result = make_pacing("checkin", interval=value, jitter=0.0)
-        result["source"] = "legacy_gap"
-        return result, result["source"]
+        result["source"] = source
+        return result, source
     result = make_pacing("checkin",
                          interval=DEFAULT_MANUAL_CHECKIN_INTERVAL_SECONDS,
                          jitter=DEFAULT_MANUAL_CHECKIN_JITTER_SECONDS)

@@ -1468,7 +1468,12 @@ def checkin_status(account, realm=None, timeout=30):
     return data
 
 
-def claim_checkin(account, realm=None, timeout=30):
+#: Upstream drops rapid same-egress claims and flips the status late; re-claim once.
+CHECKIN_CONFIRM_DELAY_SECONDS = 20.0
+CHECKIN_CONFIRM_ATTEMPTS = 2
+
+
+def claim_checkin(account, realm=None, timeout=30, confirm_delay=None, attempts=None):
     """领取每日签到；返回统一结构：
 
       {"ok": bool, "checked_in": bool, "already": bool,
@@ -1488,10 +1493,24 @@ def claim_checkin(account, realm=None, timeout=30):
                 "message": "今日已签到（积分 %s）" % int(before.get("credits") or 0),
                 "raw": before}
     body = {"req_source": _checkin_req_source(realm)}
-    raw = request_json(account, realm, PATH_CHECKIN_CLAIM, body, base="ug",
-                       timeout=timeout)
+    delay = (CHECKIN_CONFIRM_DELAY_SECONDS if confirm_delay is None
+             else float(confirm_delay))
+    tries = (CHECKIN_CONFIRM_ATTEMPTS if attempts is None
+             else max(1, int(attempts)))
+    raw = after = None
     observed_at = time.time()
-    after = checkin_status(account, realm, timeout=timeout)
+    for attempt in range(tries):
+        raw = request_json(account, realm, PATH_CHECKIN_CLAIM, body, base="ug",
+                           timeout=timeout)
+        observed_at = time.time()
+        after = checkin_status(account, realm, timeout=timeout)
+        if after.get("checked_in") is True:
+            break
+        # Upstream answers code:0 while silently dropping rapid claims from one
+        # egress, and the status flip lags by ~20s. Re-claim after a pause
+        # instead of reporting a failure that costs the account its daily credit.
+        if attempt + 1 < tries and delay > 0:
+            time.sleep(delay)
     before_credits = int(before.get("credits") or 0)
     after_credits = int(after.get("credits") or 0)
     earned = max(0, after_credits - before_credits)

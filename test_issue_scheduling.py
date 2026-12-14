@@ -332,10 +332,37 @@ class DailyCheckinPacingTests(Issue6TestBase):
         account = trae_accounts.Account({"uid": "fixture", "realm": "cn", "token": "fake"})
         with mock.patch.object(trae_client, "request_json", side_effect=[
                 {"checked_in": False, "credits": 100}, {"code": 0}, {"credits": 100}]):
-            result = trae_client.claim_checkin(account)
+            # attempts=1: this pins the single-observation semantics, not the retry.
+            result = trae_client.claim_checkin(account, attempts=1)
         self.assertIsNone(result["checked_in"])
         self.assertFalse(result["ok"])
         self.assertGreater(result["observed_at"], 0)
+
+    def test_claim_retries_once_after_a_silent_drop(self):
+        account = trae_accounts.Account({"uid": "fixture", "realm": "cn", "token": "fake"})
+        sleeps = []
+        with mock.patch.object(trae_client, "request_json", side_effect=[
+                {"checked_in": False, "credits": 100}, {"code": 0},
+                {"checked_in": False, "credits": 100}, {"code": 0},
+                {"checked_in": True, "credits": 200}]), \
+                mock.patch.object(trae_client.time, "sleep", sleeps.append):
+            result = trae_client.claim_checkin(account)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["checked_in"])
+        self.assertEqual(result["earned_credit"], 100)
+        self.assertEqual(sleeps, [trae_client.CHECKIN_CONFIRM_DELAY_SECONDS])
+
+    def test_claim_reports_failure_after_the_last_attempt(self):
+        account = trae_accounts.Account({"uid": "fixture", "realm": "cn", "token": "fake"})
+        with mock.patch.object(trae_client, "request_json", side_effect=[
+                {"checked_in": False, "credits": 100}, {"code": 0},
+                {"checked_in": False, "credits": 100}, {"code": 0},
+                {"checked_in": False, "credits": 100}]), \
+                mock.patch.object(trae_client.time, "sleep", lambda _s: None):
+            result = trae_client.claim_checkin(account)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["checked_in"])
+        self.assertEqual(result["earned_credit"], 0)
 
     def test_batch_daily_checkin_uses_pacing(self):
         accounts = [FakeAccount("cn1"), FakeAccount("cn2"),
@@ -378,7 +405,7 @@ class DailyCheckinPacingTests(Issue6TestBase):
                     "tasks", "results", "duration_ms", "pacing"):
             self.assertIn(key, result)
 
-    def test_manual_explicit_gap_stays_short_and_is_reported(self):
+    def test_manual_explicit_gap_is_clamped_to_the_safe_minimum(self):
         fake = {"ok": True, "results": {"daily_checkin": {
             "ok": True, "stats": {"earned_credit": 0}}}, "duration_ms": 1}
         with mock.patch.object(trae_tasks, "run_all_tasks",
@@ -386,11 +413,15 @@ class DailyCheckinPacingTests(Issue6TestBase):
             result = trae_tasks.run_batch_checkin(
                 [FakeAccount("cn1")], gap=1.0)
         pacing = run_all.call_args.kwargs["pacing"]
-        self.assertEqual(trae_tasks.pacing_view(pacing)["interval"], 1.0)
+        self.assertEqual(trae_tasks.pacing_view(pacing)["interval"],
+                         trae_tasks.MIN_LEGACY_CHECKIN_GAP)
         self.assertEqual(trae_tasks.pacing_view(pacing)["jitter"], 0.0)
-        self.assertEqual(result["pacing"]["source"], "legacy_gap")
-        self.assertEqual(result["pacing"]["interval"], 1.0)
+        self.assertEqual(result["pacing"]["source"], "legacy_gap_clamped")
+        self.assertEqual(result["pacing"]["interval"],
+                         trae_tasks.MIN_LEGACY_CHECKIN_GAP)
         self.assertEqual(result["pacing"]["jitter"], 0.0)
+        pacing, source = trae_tasks.resolve_manual_checkin_pacing(gap=60.0)
+        self.assertEqual((pacing["interval"], source), (60.0, "legacy_gap"))
 
     def test_manual_without_gap_uses_short_default(self):
         fake = {"ok": True, "results": {"daily_checkin": {
@@ -430,7 +461,7 @@ class DailyCheckinPacingTests(Issue6TestBase):
         self.assertEqual(result["pacing"]["jitter"], 75.0)
         self.assertEqual(result["pacing"]["source"], "explicit_interval")
 
-    def test_manual_gap_pacing_waits_one_second_in_task(self):
+    def test_manual_gap_pacing_waits_the_clamped_minimum_in_task(self):
         pacing, _ = trae_tasks.resolve_manual_checkin_pacing(gap=1.0)
         sleeps = []
         pacing["sleep"] = sleeps.append
@@ -440,9 +471,10 @@ class DailyCheckinPacingTests(Issue6TestBase):
                 accounts=[FakeAccount("cn1"), FakeAccount("cn2")],
                 pacing=pacing, trigger="test")
         self.assertTrue(result["ok"])
-        self.assertEqual(sleeps, [1.0])
-        self.assertEqual(result["stats"]["paced_seconds"], 1.0)
-        self.assertEqual(result["stats"]["pacing"]["source"], "legacy_gap")
+        self.assertEqual(sleeps, [trae_tasks.MIN_LEGACY_CHECKIN_GAP])
+        self.assertEqual(result["stats"]["paced_seconds"],
+                         trae_tasks.MIN_LEGACY_CHECKIN_GAP)
+        self.assertEqual(result["stats"]["pacing"]["source"], "legacy_gap_clamped")
 
     def test_run_checkin_compat_keys(self):
         cn = FakeAccount("cn1")

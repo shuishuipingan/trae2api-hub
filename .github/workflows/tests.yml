@@ -35,6 +35,7 @@ jobs:
           python -m unittest test_startup_probe
           python -m unittest test_session_affinity
           python -m unittest test_account_probe
+          python -m unittest test_agent_opencode
           python -m unittest test_issue_risk
           python -m unittest test_qoder_adapter test_qoder_http
           python -m unittest test_live_catalog
