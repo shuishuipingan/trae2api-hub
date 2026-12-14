@@ -65,7 +65,8 @@ class SoloStreamUsage(unittest.TestCase):
                                 ({"cached_tokens": -1}, None),
                                 ({"prompt_cache_hit_tokens": 0}, 0),
                                 ({"cache_read_input_tokens": "2"}, 2),
-                                ({"prompt_tokens_details": {"cached_tokens": 2}}, 2)):
+                                ({"prompt_tokens_details": {"cached_tokens": 2}}, 2),
+                                ({"completion_tokens_details": {"cached_tokens": 5}}, None)):
             with self.subTest(cache=cache):
                 self.http.frames = fixture.solo_frames({
                     "response": "fixture", "finish_reason": "stop", **fixture.USAGE, **cache,

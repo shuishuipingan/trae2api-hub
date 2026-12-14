@@ -6306,9 +6306,12 @@ def _open_solo_chat(account, body_bytes, timeout):
 
 
 def _solo_cached_tokens(event):
-    """Return the reported cache count, or None if no valid count was provided."""
-    for source in (event, event.get("completion_tokens_details"),
-                   event.get("prompt_tokens_details")):
+    """Return the reported prompt-cache count, or None if no valid count was provided.
+
+    Only prompt-side sources are read: a count found under
+    completion_tokens_details would be misattributed to the prompt cache.
+    """
+    for source in (event, event.get("prompt_tokens_details")):
         if not isinstance(source, dict):
             continue
         for key in ("prompt_cache_hit_tokens", "cache_read_input_tokens", "cached_tokens"):
@@ -7686,7 +7689,7 @@ def should_retry_envelope(exc, emitted_bytes, attempt):
 
 
 def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
-                                  holder, account, *, opener=None):
+                                  holder, account, *, opener=None, session_scope=None):
     """非流式：流内瞬时错误信封 / 传输抖动 -> 重开上游重新聚合。
 
     仅用于客户端尚未收到任何字节的非流式路径。返回 (chat_obj, account)：
@@ -7714,7 +7717,8 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                 time.sleep(attempt + 1)
                 try:
                     new_resp, account, _ = opener(
-                        payload, session_key=session_key, target_realm=realm)
+                        payload, session_key=session_key, target_realm=realm,
+                        session_scope=session_scope)
                 except TerminalProviderError:
                     raise
                 except Exception as reopen_exc:
@@ -7738,7 +7742,8 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                 time.sleep(attempt + 1)
                 try:
                     new_resp, account, _ = opener(
-                        payload, session_key=session_key, target_realm=realm)
+                        payload, session_key=session_key, target_realm=realm,
+                        session_scope=session_scope)
                 except TerminalProviderError:
                     raise
                 except Exception as reopen_exc:
@@ -7813,7 +7818,8 @@ def pool_guard(account, model, realm, tokens=0):
     return bool(result), "", ""
 
 
-def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, *, solo_model=None):
+def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, *,
+                     solo_model=None, session_scope=None):
     """构造 Trae 请求体并打开上游 SSE。返回 (resp, account, body_bytes)。
 
     usage_ctx：可选**出参** dict，回填推理档位审计信息（effort_requested =
@@ -7854,11 +7860,17 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
         usage_ctx["realm"] = realm
         usage_ctx["model_key"] = model_key
 
+    session_scope = session_scope or (usage_ctx or {}).get("session_scope")
     if not session_key:
         session_key = derive_affinity_key(body_obj.get("messages"))
         if session_key and AFFINITY_DEBUG:
             log("affinity: derived %s for %d msgs"
                 % (session_key, len(body_obj.get("messages") or [])))
+    if session_key and session_scope:
+        # Affinity is per caller: two API keys that happen to use the same
+        # conversation id (or the same prompt prefix) must not be able to pin
+        # each other onto one upstream account.
+        session_key = (session_scope, session_key)
 
     total = _realm_ready_total(realm, model)
     tried = set()
@@ -9689,6 +9701,14 @@ class Handler(BaseHTTPRequestHandler):
     def _key_realm(self):
         """Realm bound to the key this request used, or "" when unbound."""
         return (self.key_entry or {}).get("realm") or ""
+
+    def _session_scope(self, kind="raw"):
+        """Namespace affinity keys by the calling API key id ("" when keyless)."""
+        return (kind, self._key_id_for_usage())
+
+    def _scoped_session_key(self, raw, kind="raw"):
+        """Explicit client session id, isolated per API key."""
+        return (self._session_scope(kind), str(raw).strip()) if raw else None
 
     def _key_id_for_usage(self):
         """usage 行归属用的 API key 标识（panel 分配的 id / legacy / launcher）。
@@ -11605,7 +11625,9 @@ class Handler(BaseHTTPRequestHandler):
             payload, catalog_meta=meta, supported=supported_efforts(meta))
         model = chat_req.get("model") or payload.get("model") or "auto"
         want_stream = bool(payload.get("stream"))
-        session_key = extract_session_key(self.headers, chat_req)
+        session_key = self._scoped_session_key(
+            extract_session_key(self.headers, chat_req))
+        session_scope = self._session_scope()
         fp = prompt_fingerprint(chat_req.get("messages"))
         t_start = time.time()
         # ---- 形态决策单点：在这里算唯一一次，随 chat_req 下传 ----
@@ -11619,7 +11641,7 @@ class Handler(BaseHTTPRequestHandler):
                chat_req.get("reasoning_effort"),
                bool(chat_req.get("_qd_structured"))))
         try:
-            usage_ctx = {}
+            usage_ctx = {"session_scope": self._session_scope()}
             deg = self._prepare_degrade(chat_req.get("model") or model, req_realm)
             if deg:
                 _orig = chat_req.get("model") or model
@@ -11731,7 +11753,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 chat_obj, account = aggregate_with_envelope_retry(
                     upstream, chat_req, session_key, req_realm, model,
-                    holder, account)
+                    holder, account, session_scope=self._session_scope())
             except TerminalProviderError as exc:
                 return self._terminal_provider_error(exc, model, t_start)
             except UpstreamStatus as exc:
@@ -11757,7 +11779,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_responses(self, payload):
         """Serve /v1/responses by translating to chat completions upstream."""
-        session_key = extract_session_key(self.headers, payload)
+        session_key = self._scoped_session_key(
+            extract_session_key(self.headers, payload))
+        session_scope = self._session_scope()
         custom_names = custom_tool_names(payload.get("tools"))
         chat_req = responses_to_chat(payload)
         model = payload.get("model") or "auto"
@@ -11774,7 +11798,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             # 自动换区：同上（Responses 的模型在 chat_req 里）
             req_realm = self._effective_realm(chat_req.get("model") or model)
-            usage_ctx = {}          # P1-3：推理档位审计出参（下传给 open_upstream）
+            usage_ctx = {"session_scope": self._session_scope()}   # P1-3：推理档位审计出参
             deg = self._prepare_degrade(chat_req.get("model") or model, req_realm)
             if deg:
                 _orig = chat_req.get("model") or model
@@ -11971,7 +11995,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 chat_obj, account = aggregate_with_envelope_retry(
                     upstream, chat_req, session_key, req_realm, model,
-                    holder, account, opener=opener)
+                    holder, account, opener=opener,
+                    session_scope=self._session_scope())
             except TerminalProviderError as exc:
                 return self._terminal_provider_error(exc, model, t_start)
             except UpstreamStatus as exc:
@@ -12233,7 +12258,9 @@ class Handler(BaseHTTPRequestHandler):
         # 保持原始终端 stream 意图
         want_stream = bool(payload.get("stream"))
         # 转换统一在 build_trae_body 内做（压平/parts/工具注入）
-        session_key = extract_session_key(self.headers, payload)
+        session_key = self._scoped_session_key(
+            extract_session_key(self.headers, payload))
+        session_scope = self._session_scope()
         fp = prompt_fingerprint(payload.get("messages"))
         t_start = time.time()
         effort = requested_effort(payload)   # 与 usage 记账、请求体构造同源
@@ -12243,7 +12270,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             # 自动换区：未显式指定且未绑 Key 时，按模型归属决定出口
             req_realm = self._effective_realm(model)
-            usage_ctx = {}          # P1-3：推理档位审计出参（下传给 open_upstream）
+            usage_ctx = {"session_scope": self._session_scope()}   # P1-3：推理档位审计出参
             deg = self._prepare_degrade(model, req_realm)
             if deg:
                 _orig = model
@@ -12411,7 +12438,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 result, account = aggregate_with_envelope_retry(
                     upstream, payload, session_key, req_realm, model,
-                    holder, account)
+                    holder, account, session_scope=self._session_scope())
             except TerminalProviderError as exc:
                 return self._terminal_provider_error(exc, model, t_start)
             except UpstreamStatus as exc:
