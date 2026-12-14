@@ -312,6 +312,7 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
 
     def test_provider_business_codes_keep_their_http_class(self):
         for code, status, kind in ((4008, 429, "quota_exceeded"),
+                                   (4011, 429, "rate_limited"),
                                    (4015, 403, "risk_control"),
                                    (4019, 403, "risk_control")):
             with self.subTest(code=code):

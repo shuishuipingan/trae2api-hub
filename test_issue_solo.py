@@ -318,8 +318,9 @@ def main():
         try:
             P.trae_settings.set_model_context(P.ACCOUNTS_DIR, MODEL, "1K",
                                               meta=meta, realm="cn")
+            # The budget is tokens, not UTF-8 bytes: ~3.4K ASCII characters is 1K tokens.
             small = {"model": MODEL, "stream": False,
-                     "messages": [{"role": "user", "content": "x" * 2000}]}
+                     "messages": [{"role": "user", "content": "x" * 4096}]}
             calls_before = len(solo_calls)
             code, body = http.post("/v1/agent/chat", small)
             check("SOLO 超限 -> 400", code == 400, code)

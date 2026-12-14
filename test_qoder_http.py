@@ -502,7 +502,9 @@ class QoderHTTP(unittest.TestCase):
         S.set_model_context(self.accounts, MODEL, "1K", realm="cn", max_tokens=4096)
         for stream in (False, True):
             with self.subTest(stream=stream):
-                payload = {"model": MODEL, "messages": [{"role": "user", "content": "x" * 2048}],
+                # The budget is in tokens: 1K tokens is ~3.4K ASCII characters under
+                # the documented estimate (0.3 token per non-CJK character).
+                payload = {"model": MODEL, "messages": [{"role": "user", "content": "x" * 4096}],
                            "max_tokens": 8, "stream": stream}
                 before = copy.deepcopy(payload)
                 status, text, _ = self.request(body=payload)

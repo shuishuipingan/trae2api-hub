@@ -88,7 +88,7 @@ except Exception:                           # ImportError / 语法错误都回�
 
 TRAE_CLIENT_SOURCE = "trae_client" if _trae_client is not None else "embedded"
 
-VERSION = "1.10.0"
+VERSION = "1.11.0"
 
 SOLO_MODEL_ALIASES = {
     "Seed-Code": "Doubao-Seed-Code",
@@ -462,6 +462,25 @@ START_SCRIPT = "start-trae2api-hub.bat" if IS_WINDOWS \
 FIREWALL_SCRIPT = "allow-firewall.bat" if IS_WINDOWS else "allow-firewall.sh"
 
 
+def _probe_model_for_realm(realm):
+    """Pick a real model for the account test probe; never a hardcoded guess.
+
+    The catalog is the source of truth: the old hardcoded names (Doubao-1.5-pro
+    / gpt-4o) are no longer served upstream and made every test return 400.
+    """
+    realm = trae_realm(realm)
+    try:
+        for mid, meta in fetch_models(realm) or []:
+            if not mid:
+                continue
+            if isinstance(meta, dict) and meta.get("available") is False:
+                continue
+            return str(mid)
+    except Exception:
+        pass
+    return "Doubao-1.5-pro" if realm == "cn" else "gpt-4o"
+
+
 def port_owner_hint(port):
     """One-liner(s) the user can paste to see which process holds a port."""
     cmds = ["netstat -ano | findstr :%d" % port] if IS_WINDOWS else \
@@ -588,6 +607,15 @@ class ProviderQuota(TerminalProviderError):
 
     def __init__(self):
         super().__init__(429, "Trae 4008: upstream quota exhausted; wait for quota to reset.")
+
+
+class ProviderRateLimit(TerminalProviderError):
+    """Trae 4011: upstream rate limit. Terminal for this request, brief account cooldown."""
+
+    provider_code = 4011
+
+    def __init__(self):
+        super().__init__(429, "Trae 4011: upstream rate limit; wait before retrying.")
 
 
 class ProviderRisk(TerminalProviderError):
@@ -6769,6 +6797,7 @@ TRAE_ERROR_MAP = {
     4015: (403, "risk_control"),     # 上游拒绝 -> 只冷却命中账号，终止当前请求
     4019: (403, "risk_control"),
     4008: (429, "quota_exceeded"),   # 免费额度用尽，不是 4015 风控
+    4011: (429, "rate_limited"),     # 上游限流：终止本次请求并短暂冷却账号
     4023: (400, "model_unknown"),    # 模型未知 -> 用 model_list 的 name
 }
 
@@ -6801,6 +6830,8 @@ def _provider_risk_code(code):
 def _terminal_provider_code(code):
     if (type(code) is int and code == 4008) or code == "4008":
         return ProviderQuota()
+    if (type(code) is int and code == 4011) or code == "4011":
+        return ProviderRateLimit()
     risk_code = _provider_risk_code(code)
     return ProviderRisk(risk_code) if risk_code is not None else None
 
@@ -7135,21 +7166,34 @@ def iter_trae_events(resp):
             yield (event or "message", payload)
 
 
+def estimate_context_tokens(content):
+    """Rough token estimate for a request payload (never an upstream tokenizer).
+
+    The configured budget is in tokens, so counting UTF-8 bytes made the guard
+    about 5x too strict for Chinese (3 bytes per character, ~0.6 token per
+    character). CJK characters are counted at 0.6 token and everything else at
+    0.3 token, which stays conservative for both scripts.
+    """
+    text = json.dumps(content, ensure_ascii=False, separators=(",", ":"))
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    return int(cjk * 0.6 + (len(text) - cjk) * 0.3)
+
+
 def enforce_model_context(payload, model, realm):
     """Enforce an explicitly configured local estimated budget; never truncate history.
 
-    This is not an upstream tokenizer or a way to unlock the provider's window.
-    UTF-8 bytes are a deliberately conservative estimate for text/tool JSON.
+    This is not an upstream tokenizer or a way to unlock the provider's window;
+    see estimate_context_tokens() for the deliberately conservative estimate.
     """
     meta = catalog_meta_for(model, realm)
     limit = trae_settings.model_context_tokens(ACCOUNTS_DIR, model, meta=meta, realm=realm)
     if not limit:
         return
     content = {key: payload[key] for key in ("messages", "tools", "tool_choice") if key in payload}
-    estimate = len(json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    estimate = estimate_context_tokens(content)
     reserve = estimate_request_tokens(payload)
     if estimate + reserve > limit:
-        raise UpstreamStatus(400, "Configured local context budget exceeded: UTF-8 estimate %d + output reserve %d > %d tokens. No messages were truncated; this estimate is not provider token usage." % (estimate, reserve, limit))
+        raise UpstreamStatus(400, "Configured local context budget exceeded: estimated %d tokens + output reserve %d > %d tokens. No messages were truncated; this estimate is not provider token usage." % (estimate, reserve, limit))
 
 
 def build_trae_body(payload, account=None, model_key=None, realm=None):
@@ -7577,24 +7621,64 @@ def _to_int_status(status):
 
 def _upstream_status_message(exc):
     if isinstance(exc, TerminalProviderError):
-        return exc.detail, "risk_control" if isinstance(exc, ProviderRisk) else "quota_exceeded"
+        if isinstance(exc, ProviderRisk):
+            kind = "risk_control"
+        elif isinstance(exc, ProviderRateLimit):
+            kind = "rate_limited"
+        else:
+            kind = "quota_exceeded"
+        return exc.detail, kind
     return friendly_upstream_error(_to_int_status(exc.status), exc.detail)
 
 
 def _note_provider_risk(account, exc, model):
-    if account is not None:
-        account.note_error("Trae %d: provider refusal" % exc.provider_code,
-                           code=exc.provider_code, model=model)
+    """Record a risk refusal on the account; accounting must never break a reply."""
+    note = getattr(account, "note_error", None)
+    if not callable(note):
+        return
+    try:
+        note("Trae %d: provider refusal" % exc.provider_code,
+             code=exc.provider_code, model=model)
         log("account %s received provider refusal %d; stopping this request"
-            % (account.uid[:8], exc.provider_code), level="WARN", tag="chat")
+            % (str(getattr(account, "uid", ""))[:8], exc.provider_code),
+            level="WARN", tag="chat")
+    except Exception as error:
+        log("risk note failed: %s" % str(error)[:120], level="WARN", tag="chat")
+
+
+# A wall-hitting account must stop being sent upstream: 4011 is a short
+# rate-limit window, 4008 is exhausted until the quota resets. Risk codes keep
+# their own, longer windows in note_error().
+_TERMINAL_COOLDOWN = {4008: 1800, 4011: 60}
+
+
+def _note_provider_terminal(account, exc, model):
+    """Record account state for a terminal business refusal; never rotate."""
+    if account is None:
+        return
+    if isinstance(exc, ProviderRisk):
+        _note_provider_risk(account, exc, model)
+        return
+    code = getattr(exc, "provider_code", None)
+    cooldown = _TERMINAL_COOLDOWN.get(code)
+    note = getattr(account, "note_error", None)
+    if cooldown is None or not callable(note):
+        return
+    label = "rate limited" if code == 4011 else "quota exhausted"
+    try:
+        note("Trae %s: %s" % (code, label), code=code, model=model,
+             cooldown=cooldown)
+        log("account %s cooled %.0fs after Trae %s (%s)"
+            % (str(getattr(account, "uid", ""))[:8], cooldown, code, label),
+            level="WARN", tag="chat")
+    except Exception:
+        pass
 
 
 def _handle_envelope_account_cooldown(account, exc, model=None, session_key=None):
     """Apply account state for a non-200 SSE envelope."""
-    if isinstance(exc, ProviderRisk):
-        _note_provider_risk(account, exc, model)
-        return
-    if isinstance(exc, ProviderQuota):
+    if isinstance(exc, TerminalProviderError):
+        _note_provider_terminal(account, exc, model)
         return
     detail = getattr(exc, "detail", "") or ""
     if "4008" in detail or "exceeded the quota" in detail.lower():
@@ -7857,8 +7941,11 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
     body_bytes = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
     if usage_ctx is not None:
         usage_ctx["effort_requested"] = requested_effort(payload)
-        usage_ctx["effort"] = (body_obj.get("parameters") or {}).get(
-            "reasoning_effort")
+        _params = body_obj.get("parameters") or {}
+        # Built-in Trae models receive reasoning_effort_level; external ones
+        # reasoning_effort. Reading only the latter left the usage log empty.
+        usage_ctx["effort"] = (_params.get("reasoning_effort_level")
+                            or _params.get("reasoning_effort"))
         usage_ctx["realm"] = realm
         usage_ctx["model_key"] = model_key
 
@@ -7968,8 +8055,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
                 code, detail = trae_exc_code_detail(exc)
 
             if terminal is not None:
-                if isinstance(terminal, ProviderRisk):
-                    _note_provider_risk(account, terminal, model)
+                _note_provider_terminal(account, terminal, model)
                 raise terminal
             if code in (401, 403) and not refreshed:
                 if trae_refresh_account(account, realm, force=True):
@@ -10072,17 +10158,22 @@ class Handler(BaseHTTPRequestHandler):
         return self._error(404, "not found")
 
     def _admin_test_account(self, account):
-        model = "Doubao-1.5-pro" if acc_realm(account) == "cn" else "gpt-4o"
+        realm = acc_realm(account)
+        model = _probe_model_for_realm(realm)
+        solo_key = _routed_solo_key(model) if realm == "cn" else None
         started = time.time()
         try:
-            response, used, _ = open_upstream({"model": model, "max_tokens": 32,
+            opener = partial(open_upstream, solo_model=solo_key) if solo_key \
+                else open_upstream
+            response, used, _ = opener({"model": model, "max_tokens": 32,
                 "messages": [{"role": "user", "content": "hi"}]},
-                target_realm=acc_realm(account))
+                target_realm=realm)
+            holder = {"solo_model": solo_key} if solo_key else None
             with response:
                 try:
-                    aggregate_stream(response, model, None)
-                except ProviderRisk as exc:
-                    _note_provider_risk(used, exc, model)
+                    aggregate_stream(response, model, None, holder=holder)
+                except TerminalProviderError as exc:
+                    _note_provider_terminal(used, exc, model)
                     raise
             return {"ok": True, "model": model, "elapsed_ms": int((time.time()-started)*1000)}
         except TerminalProviderError as exc:
@@ -11081,6 +11172,7 @@ class Handler(BaseHTTPRequestHandler):
                       "account": account}
 
             def _http_error(exc):
+                _note_provider_terminal(account, exc, model)
                 record_error(model, exc.status, exc.detail,
                              elapsed_ms=int((time.monotonic()-started)*1000))
                 msg, kind = _upstream_status_message(exc)
@@ -11146,6 +11238,7 @@ class Handler(BaseHTTPRequestHandler):
                 record_error(model, status, str(detail)[:200],
                              elapsed_ms=int((time.monotonic()-started)*1000))
                 if isinstance(exc, TerminalProviderError):
+                    _note_provider_terminal(account, exc, model)
                     msg, etype = _upstream_status_message(exc)
                     code = exc.provider_code
                 elif isinstance(exc, UpstreamStatus):
@@ -11171,8 +11264,10 @@ class Handler(BaseHTTPRequestHandler):
         except (SoloRequestError, SoloImageError) as exc:
             return self._error(400, str(exc), "invalid_request_error")
         except TerminalProviderError as exc:
-            # 4008 quota / 4015/4019 risk keep their business code and HTTP class
-            # instead of being flattened into a generic 502.
+            # 4008 quota / 4011 rate limit / 4015/4019 risk keep their business code
+            # and HTTP class instead of being flattened into a generic 502, and the
+            # account stops being sent upstream while the window lasts.
+            _note_provider_terminal(account, exc, model)
             record_error(model, exc.status, exc.detail,
                          elapsed_ms=int((time.monotonic()-started)*1000))
             msg, kind = _upstream_status_message(exc)
@@ -11182,15 +11277,23 @@ class Handler(BaseHTTPRequestHandler):
             record_error(model, 502, str(exc)[:200],
                          elapsed_ms=int((time.monotonic()-started)*1000))
             return self._error(502, "Trae SOLO upstream failed: %s" % exc, "upstream_error")
+        effort_requested = requested_effort(payload)
+        effort_sent = normalize_reasoning_effort(
+            effort_requested, catalog_meta_for(model, "cn"))[0]
         record_usage(model, result.get("usage"), stream=bool(payload.get("stream")),
                      elapsed_ms=int((time.monotonic()-started)*1000),
                      account=account.uid, key_id=self._key_id_for_usage(),
-                     fp=prompt_fingerprint(payload.get("messages")), request_id=request_id)
+                     fp=prompt_fingerprint(payload.get("messages")), request_id=request_id,
+                     effort_requested=effort_requested, effort=effort_sent)
         tool_calls = result.get("tool_calls") or []
         if payload.get("stream"):
             self._sse_begin()
             cid = "chatcmpl-" + uuid.uuid4().hex
             delta = {"role": "assistant", "content": result["content"] or None}
+            if result.get("reasoning"):
+                # Buffered replay: thinking is already complete, but it must not be
+                # dropped from the stream (issue #23).
+                delta["reasoning_content"] = result["reasoning"]
             if tool_calls:
                 delta["tool_calls"] = [
                     {"index": i, "id": call["id"], "type": "function",
@@ -11576,11 +11679,14 @@ class Handler(BaseHTTPRequestHandler):
             account = POOL.get(uid)
             if not account:
                 return self._error(404, "no such account")
+            realm = acc_realm(account)
             test_model = payload.get("model") or "auto"
             if str(test_model).strip().lower() == "auto":
-                # `/accounts/test` uses the raw_chat upstream; `auto` is not a
-                # raw model and always returns upstream 400. Pick a real model.
-                test_model = "Doubao-1.5-pro" if acc_realm(account) == "cn" else "gpt-4o"
+                # `auto` is not a real upstream model; take one from the catalog.
+                test_model = _probe_model_for_realm(realm)
+            # CN chat models are served by SOLO; without solo_model the probe
+            # hits raw_chat and comes back 4023/400 even for a healthy account.
+            solo_key = _routed_solo_key(test_model) if realm == "cn" else None
             test_payload = {
                 "model": test_model,
                 "messages": [{"role": "user", "content": "hi"}],
@@ -11588,12 +11694,16 @@ class Handler(BaseHTTPRequestHandler):
             }
             t0 = time.time()
             try:
-                resp, acc, _ = open_upstream(test_payload, target_realm=acc_realm(account))
+                opener = partial(open_upstream, solo_model=solo_key) if solo_key \
+                    else open_upstream
+                resp, acc, _ = opener(test_payload, target_realm=realm)
+                holder = {"solo_model": solo_key} if solo_key else None
                 with resp:
                     try:
-                        chat_obj = aggregate_stream(resp, test_model, None)
-                    except ProviderRisk as exc:
-                        _note_provider_risk(acc, exc, test_model)
+                        chat_obj = aggregate_stream(resp, test_model, None,
+                                                    holder=holder)
+                    except TerminalProviderError as exc:
+                        _note_provider_terminal(acc, exc, test_model)
                         raise
                 wall_ms = int((time.time() - t0) * 1000)
                 choices = chat_obj.get("choices") or []

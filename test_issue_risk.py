@@ -327,26 +327,46 @@ class ProviderRiskTests(unittest.TestCase):
                     self.transport.assert_called_once()
                     self.assert_first_only(4015)
 
-    def test_quota_4008_mapping_and_account_state_are_unchanged(self):
+    def test_quota_4008_is_terminal_and_cools_the_account(self):
         self.transport.side_effect = [http_error(429, {"code": 4008,
                                                       "message": "exceeded the quota"})]
         with self.assertRaises(P.UpstreamStatus) as raw:
             self.open()
         self.assertEqual(raw.exception.status, 429)
-        self.assertNotIsInstance(raw.exception, P.ProviderRisk)
+        self.assertIsInstance(raw.exception, P.ProviderQuota)
         self.transport.assert_called_once()
+        self.assert_cooled(self.first, 4008)
 
         with self.assertRaises(P.UpstreamStatus) as sse:
             list(P.iter_inner_sse(io.BytesIO(event("error", code=4008))))
         self.assertEqual(sse.exception.status, 429)
-        self.assertNotIsInstance(sse.exception, P.ProviderRisk)
         P._handle_envelope_account_cooldown(self.first, sse.exception,
                                             model=MODEL, session_key="fixture-session")
         self.assertEqual(P._upstream_status_message(sse.exception)[1], "quota_exceeded")
-        self.assertEqual(self.first.to_dict(), self.first_before)
+        self.assert_cooled(self.first, 4008)
         self.assertEqual(self.second.to_dict(), self.second_before)
         self.refresh.assert_not_called()
         self.assertEqual(self.pool.affinity.get("fixture-session"), self.first.uid)
+
+    def test_rate_limit_4011_is_429_and_cools_briefly(self):
+        for raw in (False, True):
+            with self.subTest(raw=raw):
+                self.reset_pool()
+                upstream = (http_error(429, {"code": 4011, "message": SECRET}) if raw
+                            else io.BytesIO(event("error", code="4011", message=SECRET)))
+                self.transport.side_effect = [upstream]
+                handler = self.request(PATHS[0], False)
+                self.assertEqual(handler.status, 429)
+                error = handler.result["error"]
+                self.assertEqual((error["code"], error["type"]),
+                                 (4011, "rate_limited"))
+                self.assertNotIn(SECRET, json.dumps(error))
+                self.assertEqual(self.pool.picked, [self.first.uid])
+                self.assert_cooled(self.first, 4011)
+                self.assertEqual(self.second.to_dict(), self.second_before)
+                self.refresh.assert_not_called()
+                self.sleep.assert_not_called()
+                P.record_usage.assert_not_called()
 
     def test_upstream_quota_4008_is_terminal_in_all_response_modes(self):
         for path in PATHS:
@@ -365,12 +385,21 @@ class ProviderRiskTests(unittest.TestCase):
                         self.refresh.assert_not_called()
                         self.sleep.assert_not_called()
                         self.assertEqual(self.pool.picked, [self.first.uid])
-                        # A successful HTTP handshake updates the connection timestamp.
-                        first_expected = dict(self.first_before, last_ok_at=self.now) if not raw else self.first_before
-                        self.assertEqual(self.first.to_dict(), first_expected)
+                        self.assert_cooled(self.first, 4008, handshake=not raw)
                         self.assertEqual(self.second.to_dict(), self.second_before)
                         self.assertEqual(self.pool.affinity.get("fixture-session"), self.first.uid)
                         P.record_usage.assert_not_called()
+
+    def assert_cooled(self, account, code, handshake=False):
+        """A wall-hitting account is cooled, never rotated and never disabled."""
+        self.assertTrue(account.enabled)
+        self.assertEqual(account.cooldown_until,
+                         self.now + P._TERMINAL_COOLDOWN[code])
+        self.assertEqual(account.breaker_until, 0)
+        self.assertIn(str(code), account.last_error)
+        self.assertNotIn(SECRET, account.last_error)
+        if handshake:
+            self.assertEqual(account.last_ok_at, self.now)
 
     def assert_quota_terminal(self, handler, path, sse):
         if not sse:
@@ -411,7 +440,7 @@ class ProviderRiskTests(unittest.TestCase):
                 self.assert_quota_terminal(self.request(path, streaming), path, streaming)
                 self.assertEqual(self.transport.call_count, 2)
                 self.assertEqual(self.pool.picked, [self.first.uid, self.second.uid])
-                self.assertEqual(self.second.to_dict(), self.second_before)
+                self.assert_cooled(self.second, 4008)
                 P.record_usage.assert_not_called()
 
     def test_ordinary_429_is_still_retryable_not_upstream_quota(self):
