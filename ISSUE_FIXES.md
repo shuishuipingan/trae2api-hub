@@ -38,7 +38,7 @@ POST /settings/model-context 接受 model、label、realm；空 label 清除覆�
 | --- | --- |
 | python _test_trae.py | 240 PASS / 0 FAIL |
 | python -m unittest test_issue_context test_issue_desktop test_issue_scheduling | 84 tests OK（35 + 12 + 37） |
-| python test_issue_usage.py | 64 checks / 0 FAIL |
+| python _test_issue_usage.py | 64 checks / 0 FAIL |
 | python test_issue_http.py | 95 PASS / 0 FAIL |
 | python test_issue_solo.py | 52 PASS / 0 FAIL |
 | python test_issue_packaging.py | 63 PASS / 0 FAIL，5 项 Windows POSIX 执行位检查跳过 |

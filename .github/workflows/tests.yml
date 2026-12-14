@@ -25,7 +25,7 @@ jobs:
         run: |
           python _test_trae.py
           python -m unittest test_issue_context test_issue_desktop test_issue_scheduling
-          python test_issue_usage.py
+          python _test_issue_usage.py
           python test_issue_http.py
           python test_issue_solo.py
           python -m unittest test_issue_solo_groups test_issue_stream_usage test_issue_solo_images
