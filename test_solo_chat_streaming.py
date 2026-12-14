@@ -12,6 +12,14 @@ import trae_proxy as proxy
 
 
 class SoloStreamingTest(unittest.TestCase):
+    def setUp(self):
+        # Hermetic: a developer machine with a configured API key must not turn
+        # these transport tests into 401s.
+        auth = patch.multiple(proxy, auth_required=lambda: False,
+                              identify_key=lambda _key: None, API_KEY=None)
+        auth.start()
+        self.addCleanup(auth.stop)
+
     def test_client_disconnect_closes_upstream_during_idle(self):
         waiting = threading.Event()
         closed = threading.Event()
