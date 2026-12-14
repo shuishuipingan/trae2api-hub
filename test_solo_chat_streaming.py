@@ -49,7 +49,8 @@ class SoloStreamingTest(unittest.TestCase):
                 conn.sock.shutdown(socket.SHUT_RDWR)
                 conn.close()
                 self.assertTrue(closed.wait(3))
-                usage.assert_not_called()
+                # Partial upstream output is still accounted for exactly once.
+                usage.assert_called_once()
             finally:
                 if conn:
                     conn.close()
@@ -152,6 +153,102 @@ class SoloStreamingTest(unittest.TestCase):
                 self.assertIn(b'[DONE]', response.read())
             finally:
                 release.set()
+                if conn:
+                    conn.close()
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
+    def test_first_frame_failure_keeps_its_http_status(self):
+        for event, status, kind, code in (
+                (b'data: {"code":4019,"message":"fixture refusal"}\n', 403, "risk_control", 4019),
+                (b'data: {"code":4008,"message":"fixture quota"}\n', 429, "quota_exceeded", 4008),
+                (b'data: {"code":4001,"message":"fixture param"}\n', 400, "upstream_error", 400)):
+            with self.subTest(code=code):
+                class Upstream:
+                    def __iter__(self):
+                        yield event
+
+                    def close(self):
+                        pass
+
+                handler = proxy.Handler
+                with patch.object(proxy, "POOL", SimpleNamespace(pick=lambda **kw: SimpleNamespace(uid="fixture"))), \
+                     patch.object(handler, "_model_precheck", return_value=None), \
+                     patch.object(handler, "_effective_realm", return_value="cn"), \
+                     patch.object(handler, "_key_id_for_usage", return_value=None), \
+                     patch.object(proxy, "enforce_model_context"), \
+                     patch.object(proxy.trae_accounts, "ensure_personal_account"), \
+                     patch.object(proxy, "_open_solo_chat", return_value=Upstream()), \
+                     patch.object(proxy, "record_usage") as usage, \
+                     patch.object(proxy, "record_error") as error:
+                    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+                    thread = threading.Thread(target=server.serve_forever, daemon=True)
+                    thread.start()
+                    conn = None
+                    try:
+                        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+                        payload = {"model": "minimax-m3", "messages": [{"role": "user", "content": "hi"}],
+                                   "stream": True}
+                        conn.request("POST", "/v1/chat/completions", json.dumps(payload),
+                                     {"Content-Type": "application/json"})
+                        response = conn.getresponse()
+                        body = response.read().decode()
+                        self.assertEqual(response.status, status, body)
+                        self.assertNotIn("text/event-stream", response.getheader("Content-Type") or "")
+                        self.assertEqual(json.loads(body)["error"]["type"], kind)
+                        self.assertEqual(json.loads(body)["error"]["code"], code)
+                        if kind in ("risk_control", "quota_exceeded"):
+                            # Terminal business errors never echo upstream text.
+                            self.assertNotIn("fixture", body)
+                        usage.assert_not_called()
+                        error.assert_called_once()
+                    finally:
+                        if conn:
+                            conn.close()
+                        server.shutdown()
+                        server.server_close()
+                        thread.join()
+
+    def test_midstream_failure_ends_with_error_frame_and_done(self):
+        class Upstream:
+            def __iter__(self):
+                yield b'data: {"response":"partial"}\n'
+                yield b'data: {"code":4001,"message":"fixture param"}\n'
+
+            def close(self):
+                pass
+
+        handler = proxy.Handler
+        with patch.object(proxy, "POOL", SimpleNamespace(pick=lambda **kw: SimpleNamespace(uid="fixture"))), \
+             patch.object(handler, "_model_precheck", return_value=None), \
+             patch.object(handler, "_effective_realm", return_value="cn"), \
+             patch.object(handler, "_key_id_for_usage", return_value=None), \
+             patch.object(proxy, "enforce_model_context"), \
+             patch.object(proxy.trae_accounts, "ensure_personal_account"), \
+             patch.object(proxy, "_open_solo_chat", return_value=Upstream()), \
+             patch.object(proxy, "record_usage") as usage, \
+             patch.object(proxy, "record_error") as error:
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            conn = None
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+                payload = {"model": "minimax-m3", "messages": [{"role": "user", "content": "hi"}],
+                           "stream": True}
+                conn.request("POST", "/v1/chat/completions", json.dumps(payload),
+                             {"Content-Type": "application/json"})
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                body = response.read().decode()
+                self.assertIn("partial", body)
+                self.assertIn('"error"', body)
+                self.assertTrue(body.rstrip().endswith("data: [DONE]"))
+                self.assertNotIn('"finish_reason": "stop"', body)
+                usage.assert_not_called()
+                error.assert_called_once()
+            finally:
                 if conn:
                     conn.close()
                 server.shutdown()

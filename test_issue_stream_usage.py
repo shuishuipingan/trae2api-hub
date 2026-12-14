@@ -30,12 +30,16 @@ class SoloStreamUsage(unittest.TestCase):
                 with self.subTest(path=path, model=model):
                     status, body = self.http.post(path, model)
                     self.assertEqual(status, 200, body)
-                    delta, finish, usage = self.wire(path, model)
+                    frames = self.wire(path, model)
                     self.http.assert_request(key, group)
+                    # Incremental streaming may emit any number of delta frames;
+                    # the contract is the tail: finish chunk, then usage chunk.
+                    usage, finish, delta = frames[-1], frames[-2], frames[0]
                     self.assertEqual(usage["choices"], [])
                     self.assertEqual(usage["usage"], fixture.USAGE)
                     self.assertEqual(usage["usage"], json.loads(body)["usage"])
                     self.assertEqual(finish["choices"][0]["finish_reason"], "stop")
+                    self.assertNotIn("usage", finish)
                     for field in ("id", "object", "model", "created"):
                         self.assertEqual(delta[field], finish[field])
                         self.assertEqual(finish[field], usage[field])
