@@ -11146,8 +11146,8 @@ class Handler(BaseHTTPRequestHandler):
                 record_error(model, status, str(detail)[:200],
                              elapsed_ms=int((time.monotonic()-started)*1000))
                 if isinstance(exc, TerminalProviderError):
-                    msg, etype, code = _upstream_status_message(exc)[0], \
-                        _upstream_status_message(exc)[1], exc.provider_code
+                    msg, etype = _upstream_status_message(exc)
+                    code = exc.provider_code
                 elif isinstance(exc, UpstreamStatus):
                     msg, etype = friendly_upstream_error(status, detail)
                     code = status
