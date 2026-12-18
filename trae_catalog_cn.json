@@ -15,7 +15,7 @@
    "code_reviewer": 2,
    "code_review_summary": 2,
    "refactor": 4,
-   "solo_agent": 20
+   "solo_agent": 21
   }
  },
  "chat_groups": [
@@ -758,6 +758,212 @@
     "deepseek-v4-1-flash",
     "deepseekv41flash",
     "deepseek-v4.1-flash"
+   ],
+   "chat": true,
+   "realm": "cn"
+  },
+  {
+   "name": "deepseek-v4.1-flash-1214",
+   "multimodal": true,
+   "is_default": false,
+   "custom_config": "{\"apply_file_path\":true,\"enable_invalid_json_hint\":true,\"is_new_pe\":true,\"native_function_call\":true,\"use_v2_process\":true}",
+   "display_name": "DeepSeek-V4.1-Flash-1214",
+   "prompt_max_tokens": 936000,
+   "context_window_size": {
+    "max": [
+     1000000
+    ],
+    "default": 116000
+   },
+   "is_new": false,
+   "is_beta": false,
+   "core_memory_enable_type": "Disable",
+   "model_type": "reasoning_model",
+   "builder": null,
+   "is_preset": true,
+   "provider": null,
+   "icon": {
+    "dark": "https://lf-cdn.trae.com.cn/obj/trae-com-cn/model/deepseek-dark.svg",
+    "light": "https://lf-cdn.trae.com.cn/obj/trae-com-cn/model/deepseek.svg"
+   },
+   "status": true,
+   "fee_model_level": 2,
+   "max_mode": true,
+   "is_dollar_max": null,
+   "is_max_default": null,
+   "config_source": 1,
+   "selectable": true,
+   "commercial_info": {
+    "manual_usage": 0,
+    "info": ""
+   },
+   "tob_commercial_info": null,
+   "max_turns": {
+    "default": 70,
+    "max": 70
+   },
+   "tags": [],
+   "region": null,
+   "thinking_enable": null,
+   "temperature": null,
+   "top_p": null,
+   "top_k": null,
+   "saas_usage": {
+    "max": 1,
+    "default": null
+   },
+   "features": {
+    "access": {
+     "data": {
+      "identity_list": [
+       0,
+       5,
+       1,
+       2,
+       3,
+       100
+      ]
+     }
+    },
+    "activity_discount": {
+     "enable": true,
+     "subKey": "off_peak_member_discount_18_9",
+     "data": {
+      "current": {
+       "discount_type": "off_peak",
+       "before_consumption_rate": 0.12,
+       "consumption_rate": 0.06,
+       "discount": 50
+      },
+      "member": {
+       "before_consumption_rate": 0.12,
+       "after_consumption_rate": 0.06,
+       "discount": 50
+      },
+      "off_peak": {
+       "before_consumption_rate": 0.12,
+       "after_consumption_rate": 0.06,
+       "discount": 50,
+       "time_windows": [
+        {
+         "weekdays": [
+          1,
+          2,
+          3,
+          4,
+          5
+         ],
+         "start_minute": 0,
+         "end_minute": 540
+        },
+        {
+         "weekdays": [
+          1,
+          2,
+          3,
+          4,
+          5
+         ],
+         "start_minute": 720,
+         "end_minute": 840
+        },
+        {
+         "weekdays": [
+          1,
+          2,
+          3,
+          4,
+          5
+         ],
+         "start_minute": 1080,
+         "end_minute": 1440
+        },
+        {
+         "weekdays": [
+          6,
+          7
+         ],
+         "start_minute": 0,
+         "end_minute": 1440
+        }
+       ],
+       "time_zone": "Asia/Shanghai"
+      }
+     }
+    },
+    "consumption_rate": {
+     "enable": true,
+     "data": {
+      "rate": 0.06
+     }
+    },
+    "multimodal": {
+     "enable": true
+    },
+    "reasoning": {
+     "enable": true
+    },
+    "context_windows": {
+     "enable": true,
+     "data": {
+      "dev_context": 116000,
+      "max_context": 1000000,
+      "max_context_list": [
+       1000000
+      ],
+      "dev_turns": 70,
+      "max_turns": 70
+     }
+    }
+   },
+   "feedback_group_link": null,
+   "is_internal_usage_limit": null,
+   "is_l4_repo_restricted": null,
+   "hot_info": null,
+   "max_tokens": 64000,
+   "max_turn": 70,
+   "custom_model_type": null,
+   "enable_show_widget": null,
+   "enable_todo_thought_extract": null,
+   "todo_thought_extract_threshold": null,
+   "reasoning_effort_options": null,
+   "context_window_tokens": {
+    "dev": 116000,
+    "max": 1000000
+   },
+   "reasoning_effort_config": {
+    "support_thinking": true,
+    "options": [
+     "light",
+     "high",
+     "extra_high"
+    ],
+    "default_level": "high"
+   },
+   "upstream_key": "deepseek-v4.1-flash-1214",
+   "key": "deepseek-v4.1-flash-1214",
+   "groups": [
+    "solo_agent"
+   ],
+   "context_window": 116000,
+   "context_window_max": 1000000,
+   "thinking": {
+    "supported": true,
+    "options": [
+     "light",
+     "high",
+     "extra_high"
+    ],
+    "default_level": "high"
+   },
+   "consumption_rate": 0.06,
+   "price": null,
+   "enabled": true,
+   "aliases": [
+    "DeepSeek-V4.1-Flash-1214",
+    "deepseek-v4.1-flash-1214",
+    "deepseek-v4-1-flash-1214",
+    "deepseekv41flash1214"
    ],
    "chat": true,
    "realm": "cn"

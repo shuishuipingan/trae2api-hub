@@ -86,16 +86,19 @@ class _TransportFixture:
 
 class SoloTransport(_TransportFixture, unittest.TestCase):
     def test_catalog_groups_and_all_work_models(self):
-        self.assertEqual(P.SOLO_AGENT_ONLY, {SEED, QWEN})
+        # DeepSeek-V4.1-Flash-1214：官方只在 solo_agent / solo_agent_remote 下发，
+        # 因此也归 SOLO_AGENT_ONLY（走 solo_agent_remote）。
+        self.assertEqual(P.SOLO_AGENT_ONLY, {SEED, QWEN, "deepseek-v4.1-flash-1214"})
         canonical = set(P.SOLO_MODEL_ALIASES.values())
         cn_agent_keys = {m["key"] for m in P.trae_catalog.all_models("cn")
                          if "solo_agent" in m.get("groups", ())}
-        self.assertEqual(len(canonical), 20)
+        self.assertEqual(len(canonical), 21)
         self.assertEqual(canonical, cn_agent_keys)
         for key in canonical:
             with self.subTest(key=key):
                 self.assertIn(key, P.SOLO_AGENT_MODELS)
-                self.assertEqual(P.solo_function_for(key), AGENT if key in {SEED, QWEN} else WORK)
+                self.assertEqual(P.solo_function_for(key),
+                                 AGENT if key in {SEED, QWEN, "deepseek-v4.1-flash-1214"} else WORK)
         for alias, key in CASES:
             with self.subTest(alias=alias):
                 self.assertEqual(P._solo_agent_only_key(alias), key)
@@ -119,6 +122,23 @@ class SoloTransport(_TransportFixture, unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "solo error 4001: fixture error"):
             P.trae_solo_chat(ACCOUNT, {"model": "Seed-Code", "messages": MESSAGES})
         self.assert_request(SEED, AGENT)
+
+    def test_1214_omits_config_name_and_routes_to_agent_remote(self):
+        """DeepSeek-V4.1-Flash-1214：SOLO 接口不接受 config_name（带上即 4001）。"""
+        key = "deepseek-v4.1-flash-1214"
+        for alias in (key, "DeepSeek-V4.1-Flash-1214"):
+            with self.subTest(alias=alias):
+                result = P.trae_solo_chat(ACCOUNT, {"model": alias, "messages": MESSAGES})
+                req = self.requests[-1]
+                body = json.loads(req.data)
+                self.assertEqual(body["function"], AGENT)      # 走 solo_agent_remote
+                self.assertEqual(body["model"], key)
+                self.assertNotIn("config_name", body)          # 唯独它不能带
+                self.assertEqual(result["model"], key)
+        # 对照：兄弟模型仍必须带 config_name
+        P.trae_solo_chat(ACCOUNT, {"model": "DeepSeek-V4.1-Flash", "messages": MESSAGES})
+        sibling = json.loads(self.requests[-1].data)
+        self.assertEqual(sibling["config_name"], "deepseek-v4.1-flash")
 
 
 class SoloHTTP(_TransportFixture, unittest.TestCase):
