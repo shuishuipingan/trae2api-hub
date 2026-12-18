@@ -95,6 +95,7 @@ SOLO_MODEL_ALIASES = {
     "DeepSeek-V4-Flash": "DeepSeek-V4-Flash-Official",
     "DeepSeek-V4-Pro": "DeepSeek-V4-Pro-Official",
     "DeepSeek-V4.1-Flash": "deepseek-v4.1-flash",
+    "DeepSeek-V4.1-Flash-1214": "deepseek-v4.1-flash-1214",
     "GLM-5.2": "glm-5.2", "GLM-5.3": "glm-5.3",
     "GLM-5.3-Flash": "glm-5.3-flash", "GLM-5.3-FlashX": "glm-5.3-flashx",
     "Kimi-K2.8-Preview": "kimi-k2.8-preview", "Kimi-K3": "kimi-k3",
@@ -113,6 +114,7 @@ SOLO_AGENT_MODELS = {
     "minimax-m3", "qwen-3.7-plus", "qwen3.8-flash", "qwen3.8-max",
     "Doubao-Seed-2.1-Pro", "Doubao-Seed-2.1-Turbo", "Doubao-Seed-Evolving",
     "step-5-preview",
+    "deepseek-v4.1-flash-1214",
 } | set(SOLO_MODEL_ALIASES)
 
 # 上游 llm_utils_chat 按 function 分组，两组的模型集合不通用：
@@ -124,7 +126,12 @@ SOLO_AGENT_MODELS = {
 #   GET /api/remote/v1/models?functions=solo_agent_remote,solo_work_remote,solo_design_remote
 # 实测（2026-11-20）：Seed-Code 在 solo_agent_lite / solo_agent_remote 都能跑，
 # qwen3.8-flash 只有 solo_agent_remote 能跑，所以统一用 remote。
-SOLO_AGENT_ONLY = {"Doubao-Seed-Code", "qwen3.8-flash"}
+SOLO_AGENT_ONLY = {"Doubao-Seed-Code", "qwen3.8-flash", "deepseek-v4.1-flash-1214"}
+
+# 上游对 deepseek-v4.1-flash-1214 的 SOLO 接口不接受 config_name：带上它反而回
+# 4001 "the param is invalid"。该模型只在 solo_agent / solo_agent_remote 组下发，
+# 不带 config_name 时实测 200 且 SSE 正常（issue #35 本机复现）。
+SOLO_NO_CONFIG_NAME = {"deepseek-v4.1-flash-1214"}
 
 
 def _solo_agent_only_key(model):
@@ -6280,10 +6287,12 @@ def _solo_body(payload, model):
         "messages": messages,
         "function": solo_function_for(model),
         "stream": True,
-        "config_name": model,
         "model": model,
         "max_tokens": max_tokens,
     }
+    # 少数模型（deepseek-v4.1-flash-1214）的上游 SOLO 接口带 config_name 反而 4001。
+    if model not in SOLO_NO_CONFIG_NAME:
+        body["config_name"] = model
     tools = _solo_tools(payload)
     if tools:
         body["tools"] = tools
