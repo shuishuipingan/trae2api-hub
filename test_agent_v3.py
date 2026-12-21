@@ -60,14 +60,24 @@ class CryptoBackendTests(unittest.TestCase):
             V._pure_gcm_encrypt(key, nonce, bytes(16), b"").hex(),
             "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919")
 
-    def test_pure_and_native_backends_agree_with_aad(self):
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    def test_pure_backend_roundtrip_tamper_and_optional_native_agreement(self):
+        try:
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        except Exception:                              # noqa: BLE001
+            AESGCM = None
         for size in (0, 1, 15, 16, 17, 63, 64, 1000):
             key, nonce = os.urandom(32), os.urandom(12)
             aad, plaintext = b"1700000000", os.urandom(size)
-            expected = AESGCM(key).encrypt(nonce, plaintext, aad)
-            self.assertEqual(V._pure_gcm_encrypt(key, nonce, plaintext, aad), expected)
-            self.assertEqual(V._pure_gcm_decrypt(key, nonce, expected, aad), plaintext)
+            pure = V._pure_gcm_encrypt(key, nonce, plaintext, aad)
+            if AESGCM is not None:
+                self.assertEqual(pure, AESGCM(key).encrypt(nonce, plaintext, aad))
+            self.assertEqual(V.gcm_encrypt(key, nonce, plaintext, aad), pure)
+            self.assertEqual(V._pure_gcm_decrypt(key, nonce, pure, aad), plaintext)
+            tampered = pure[:-1] + bytes([pure[-1] ^ 1])
+            with self.assertRaises(Exception):
+                V._pure_gcm_decrypt(key, nonce, tampered, aad)
+            with self.assertRaises(Exception):
+                V._pure_gcm_decrypt(key, nonce, pure, b"1700000001")
 
     def test_payload_encryption_roundtrip_and_wire_format(self):
         fixed_salt, fixed_nonce = bytes(range(8)), bytes(range(12))
@@ -79,8 +89,7 @@ class CryptoBackendTests(unittest.TestCase):
         self.assertEqual(blob[:12], fixed_nonce)
         self.assertGreaterEqual(len(blob), 12 + 16 + len('{"hello":"world"}'))
         key = V.derive_key(bytes.fromhex(V.DEFAULT_BASE_KEY_HEX), fixed_salt)
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-        self.assertEqual(AESGCM(key).decrypt(fixed_nonce, blob[12:], b"1700000000"),
+        self.assertEqual(V.gcm_decrypt(key, fixed_nonce, blob[12:], b"1700000000"),
                          b'{"hello":"world"}')
         self.assertEqual(V.decrypt_payload(enc["body"], enc["request_pin"], enc["requested_at"]),
                          b'{"hello":"world"}')
