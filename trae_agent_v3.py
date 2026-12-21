@@ -973,6 +973,56 @@ def _tool_specs(payload):
             {"client": names}, names)
 
 
+def _first_user_basis(messages, explicit_session=None, scope=""):
+    """Deterministic conversation basis: explicit session or first user text."""
+    if explicit_session:
+        return "agent-v3-session|%s|%s" % (str(scope or ""), str(explicit_session))
+    first = ""
+    if isinstance(messages, list):
+        for msg in messages:
+            if not isinstance(msg, dict) or str(msg.get("role") or "").lower() != "user":
+                continue
+            content = msg.get("content")
+            if isinstance(content, str) and content.strip():
+                first = content.strip()
+                break
+            if isinstance(content, list):
+                parts = []
+                for part in content:
+                    if isinstance(part, str):
+                        parts.append(part)
+                    elif isinstance(part, dict):
+                        text = _part_text(part)
+                        if text:
+                            parts.append(text)
+                        else:
+                            url = _part_image_url(part)
+                            if url:
+                                parts.append("[image:%s]" % hashlib.sha256(
+                                    str(url).encode("utf-8")).hexdigest()[:16])
+                first = "\n".join(parts).strip()
+                if first:
+                    break
+            elif isinstance(content, dict):
+                first = (_part_text(content) or str(content.get("content") or "")).strip()
+                if first:
+                    break
+    if not first:
+        head = messages[:1] if isinstance(messages, list) and messages else messages
+        first = json.dumps(head, ensure_ascii=False, sort_keys=True)
+    return "agent-v3-first|%s|%s" % (str(scope or ""), first)
+
+
+def derive_conversation_id(messages, explicit_session=None, scope=""):
+    """Stable per-conversation UUID (scope by API key/account to avoid collisions)."""
+    basis = _first_user_basis(messages, explicit_session=explicit_session, scope=scope)
+    raw = bytearray(hashlib.sha256(basis.encode("utf-8")).digest()[:16])
+    raw[6] = (raw[6] & 0x0F) | 0x40
+    raw[8] = (raw[8] & 0x3F) | 0x80
+    h = bytes(raw).hex()
+    return "%s-%s-%s-%s-%s" % (h[:8], h[8:12], h[12:16], h[16:20], h[20:32])
+
+
 def _render_variables(uid, device_id, model_key, prompt, system_prompt, now=None):
     now = now or datetime.datetime.now()
     weekday = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
@@ -989,7 +1039,10 @@ def _render_variables(uid, device_id, model_key, prompt, system_prompt, now=None
         "is_auto_mode": False,
         "powered_by": model_key,
         "date": now.strftime("%Y-%m-%d"),
-        "current_time": now.strftime("%Y%m%d %H:%M:%S, ") + weekday,
+        # Keep the rendered system prompt byte-stable across turns within a
+        # day.  A per-second current_time sits before the long transcript and
+        # invalidates automatic prefix caching on every single request.
+        "current_time": now.strftime("%Y%m%d") + " 00:00:00, " + weekday,
         "user_timezone": "Asia/Shanghai",
         "workspace_folder": "",
         "workspace_folders": "",
@@ -1061,7 +1114,8 @@ def _render_variables(uid, device_id, model_key, prompt, system_prompt, now=None
 
 
 def build_task_body(account, payload, model_key, *, effort=None, uploader=None,
-                    now=None):
+                    now=None, session_scope="", explicit_session=None,
+                    conversation_id=None):
     """Build the create_agent_task JSON body for a chat payload.
 
     Uploads only current-turn images, with the same account, through uploader
@@ -1096,7 +1150,12 @@ def build_task_body(account, payload, model_key, *, effort=None, uploader=None,
         raw_rules.append({"file_path": "SYSTEM_INSTRUCTIONS.md",
                           "content": system_prompt,
                           "rule_type": "always_apply"})
-    conv_id = uuid.uuid4().hex[:24]
+    # Reuse one conversation_id for the same conversation (and API key/scope):
+    # Trae groups usage and provider prefix caches per conversation.  session_id
+    # stays fresh per task turn, matching the official client.
+    conv_id = conversation_id or derive_conversation_id(
+        payload.get("messages"), explicit_session=explicit_session,
+        scope=session_scope)
     variables = _render_variables(uid, device_id, model_key, prompt,
                                   system_prompt, now=now)
     body = {
@@ -1400,17 +1459,68 @@ def iter_deltas(resp, allowed_names=None):
                 slot["fragments"].append(data["args"])
             continue
         if event == "token_usage":
-            try:
-                usage = {}
-                for key in ("prompt_tokens", "completion_tokens", "total_tokens",
+            # The task endpoint can report cache hits under several aliases
+            # (cache_read_input_tokens / prompt_cache_hit_tokens / cached_tokens
+            # and nested prompt_tokens_details).  Keep every prompt-side field
+            # and merge multiple token_usage frames instead of overwriting.
+            src = data.get("usage") if isinstance(data.get("usage"), dict) else data
+            numeric_keys = ("prompt_tokens", "completion_tokens", "total_tokens",
                             "reasoning_tokens", "cache_creation_input_tokens",
-                            "cache_read_input_tokens"):
-                    if data.get(key) is not None:
-                        usage[key] = int(data.get(key) or 0)
+                            "cache_read_input_tokens", "cached_tokens",
+                            "prompt_cache_hit_tokens", "prompt_cache_miss_tokens")
+            incoming = {}
+            bad = False
+            for key in numeric_keys:
+                if src.get(key) is None:
+                    continue
+                if isinstance(src.get(key), bool):
+                    bad = True
+                    break
+                try:
+                    value = int(src.get(key))
+                except (TypeError, ValueError):
+                    bad = True
+                    break
+                if value < 0:
+                    bad = True
+                    break
+                incoming[key] = value
+            if not bad:
+                if "prompt_tokens" not in incoming and src.get("input_tokens") is not None:
+                    try:
+                        incoming["prompt_tokens"] = max(0, int(src.get("input_tokens") or 0))
+                    except (TypeError, ValueError):
+                        bad = True
+                if "completion_tokens" not in incoming and src.get("output_tokens") is not None:
+                    try:
+                        incoming["completion_tokens"] = max(0, int(src.get("output_tokens") or 0))
+                    except (TypeError, ValueError):
+                        bad = True
+            if not bad and incoming:
+                if usage is None:
+                    usage = {}
+                for key in ("credits", "credit", "original_credits"):
+                    if src.get(key) is not None:
+                        try:
+                            incoming[key] = int(src.get(key) or 0)
+                        except (TypeError, ValueError):
+                            incoming[key] = src.get(key)
+                if src.get("billable") is not None:
+                    incoming["billable"] = bool(src.get("billable"))
+                for key in ("prompt_tokens_details", "completion_tokens_details"):
+                    if isinstance(src.get(key), dict):
+                        incoming[key] = dict(src[key])
+                for key, value in incoming.items():
+                    if key in ("prompt_tokens_details", "completion_tokens_details") \
+                            and isinstance(usage.get(key), dict) and isinstance(value, dict):
+                        merged = dict(usage[key])
+                        merged.update(value)
+                        usage[key] = merged
+                    else:
+                        usage[key] = value
                 if "total_tokens" not in usage:
-                    usage["total_tokens"] = usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0)
-            except (TypeError, ValueError):
-                usage = None
+                    usage["total_tokens"] = (int(usage.get("prompt_tokens") or 0)
+                                             + int(usage.get("completion_tokens") or 0))
             continue
         if event == "turn_completion":
             saw_turn_completion = True

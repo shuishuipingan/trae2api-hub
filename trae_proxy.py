@@ -58,6 +58,7 @@ import subprocess
 import trae_accounts
 import trae_agent_v3
 import trae_agents
+import trae_usage
 import trae_anthropic
 import trae_catalog
 import trae_qoder
@@ -89,7 +90,7 @@ except Exception:                           # ImportError / 语法错误都回�
 
 TRAE_CLIENT_SOURCE = "trae_client" if _trae_client is not None else "embedded"
 
-VERSION = "1.13.0"
+VERSION = "1.13.1"
 
 SOLO_MODEL_ALIASES = {
     "Seed-Code": "Doubao-Seed-Code",
@@ -213,11 +214,13 @@ def _agent_v3_effort(payload, model_key):
     return "high"
 
 
-def _build_agent_v3_body(account, payload, model_key):
+def _build_agent_v3_body(account, payload, model_key, session_scope="",
+                         explicit_session=None):
     """Build the create_agent_task body, uploading current-turn images as account."""
     return trae_agent_v3.build_task_body(
         _account_view(account), payload, model_key,
-        effort=_agent_v3_effort(payload, model_key))
+        effort=_agent_v3_effort(payload, model_key),
+        session_scope=session_scope, explicit_session=explicit_session)
 
 
 def _agent_v3_delta_stream(resp, allowed_names=None):
@@ -235,10 +238,13 @@ def _agent_v3_delta_stream(resp, allowed_names=None):
         raise UpstreamStatus(502, "agent-v3 upstream: %s" % str(exc)[:300]) from exc
 
 
-def _trae_agent_v3_chat(account, payload, model_key, timeout=180):
+def _trae_agent_v3_chat(account, payload, model_key, timeout=180,
+                        session_scope="", explicit_session=None):
     """Buffered agent-v3 turn for non-stream callers and /v1/agent/chat."""
     trae_accounts.ensure_personal_account(account)
-    body_obj = _build_agent_v3_body(account, payload, model_key)
+    body_obj = _build_agent_v3_body(account, payload, model_key,
+                                    session_scope=session_scope,
+                                    explicit_session=explicit_session)
     body_bytes = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
     try:
         resp = trae_agent_v3.open_task(_account_view(account), body_bytes, timeout=timeout)
@@ -987,19 +993,10 @@ def usage_fields(usage):
                     "usage_source": "missing"}
     details = usage.get("completion_tokens_details")
     details = details if isinstance(details, dict) else {}
-    prompt_details = usage.get("prompt_tokens_details")
-    prompt_details = prompt_details if isinstance(prompt_details, dict) else {}
-    # cache 字段「有没有报」与「报了多少」必须分开：只取有键且非 None 的。
-    cached, cached_reported = 0, False
-    for source in (usage, details, prompt_details):
-        for key in ("prompt_cache_hit_tokens", "cache_read_input_tokens",
-                    "cached_tokens"):
-            if key in source and source.get(key) is not None:
-                cached = _usage_int(source.get(key))
-                cached_reported = True
-                break
-        if cached_reported:
-            break
+    # Cache-hit counts are prompt-side only.  Invalid/negative values mean
+    # "unknown", not zero; an explicit non-negative zero remains a known zero.
+    cached_value, cached_reported = trae_usage.cached_tokens_from(usage)
+    cached = cached_value if cached_value is not None else 0
     fields = {
         "prompt_tokens": _usage_int(usage.get("prompt_tokens")),
         "completion_tokens": _usage_int(usage.get("completion_tokens")),
@@ -6432,7 +6429,92 @@ def _solo_tool_calls(slots):
     return out
 
 
-def _solo_body(payload, model):
+def _first_solo_user_text(payload):
+    """First user message content, reduced to a stable text fingerprint input."""
+    messages = payload.get("messages") if isinstance(payload, dict) else None
+    for item in messages or []:
+        if not isinstance(item, dict) or str(item.get("role") or "").lower() != "user":
+            continue
+        content = item.get("content")
+        if isinstance(content, str) and content.strip():
+            return content.strip()
+        if isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, str):
+                    parts.append(part)
+                elif isinstance(part, dict):
+                    ptype = str(part.get("type") or "").lower()
+                    if ptype in ("text", "input_text") or "text" in part:
+                        value = part.get("text")
+                        if value is None:
+                            value = part.get("content")
+                        if value is not None:
+                            parts.append(str(value))
+                    else:
+                        url = part.get("image_url")
+                        if isinstance(url, dict):
+                            url = url.get("url")
+                        if not isinstance(url, str):
+                            url = part.get("url")
+                        if isinstance(url, str) and url:
+                            parts.append("[image:%s]" % hashlib.sha256(
+                                url.encode("utf-8")).hexdigest()[:16])
+            text = "\n".join(parts).strip()
+            if text:
+                return text
+        elif isinstance(content, dict):
+            text = str(content.get("text") or content.get("content") or "").strip()
+            if text:
+                return text
+    return ""
+
+
+def _stable_uuid(text):
+    raw = bytearray(hashlib.sha256(str(text).encode("utf-8")).digest()[:16])
+    raw[6] = (raw[6] & 0x0F) | 0x40
+    raw[8] = (raw[8] & 0x3F) | 0x80
+    h = bytes(raw).hex()
+    return "%s-%s-%s-%s-%s" % (h[:8], h[8:12], h[12:16], h[16:20], h[20:32])
+
+
+def _solo_session_id(payload, session_scope="", explicit_session=None):
+    """Stable session_id for llm_utils_chat (Trae groups usage/cache by it).
+
+    Mirrors the Trae client semantics: explicit conversation/session id first,
+    otherwise the first user message (scoped by API key so two callers cannot
+    collide).  The same conversation therefore keeps one session id across
+    turns, tool-result continuations and retries.
+    """
+    scope = str(session_scope or "")
+    if explicit_session is None:
+        explicit_session = extract_session_key({}, payload if isinstance(payload, dict) else {})
+    if explicit_session:
+        basis = "solo-session|%s|%s" % (scope, explicit_session)
+    else:
+        first = _first_solo_user_text(payload)
+        if not first:
+            msgs = payload.get("messages") if isinstance(payload, dict) else None
+            head = msgs[:1] if isinstance(msgs, list) and msgs else msgs
+            first = json.dumps(head if head is not None else (
+                payload.get("model") if isinstance(payload, dict) else ""),
+                ensure_ascii=False, sort_keys=True)
+        basis = "solo-first|%s|%s" % (scope, first)
+    return _stable_uuid(basis)
+
+
+def _usage_session_scope_id(usage_ctx):
+    """Extract the API-key scope id from usage_ctx['session_scope'] (kind, id)."""
+    sc = (usage_ctx or {}).get("session_scope") if isinstance(usage_ctx, dict) else None
+    if isinstance(sc, (tuple, list)) and len(sc) >= 2:
+        return str(sc[1] or "")
+    if isinstance(sc, str):
+        return sc
+    return ""
+
+
+def _solo_body(payload, model, session_scope="", explicit_session=None,
+               session_id=None, request_id=None):
     messages = _solo_messages(payload)
     if not messages:
         raise SoloRequestError("messages must not be empty")
@@ -6447,6 +6529,15 @@ def _solo_body(payload, model):
         "model": model,
         "max_tokens": max_tokens,
     }
+    # llm_utils_chat has its own session/request ids: Trae groups usage by
+    # session_id, and without it every turn is billed as a brand-new
+    # conversation (provider prefix cache never hits and the bill multiplies).
+    if session_id is None:
+        session_id = _solo_session_id(payload, session_scope=session_scope,
+                                      explicit_session=explicit_session)
+    if session_id:
+        body["session_id"] = session_id
+    body["request_id"] = str(request_id or uuid.uuid4())
     # 少数模型（deepseek-v4.1-flash-1214）的上游 SOLO 接口带 config_name 反而 4001。
     if model not in SOLO_NO_CONFIG_NAME:
         body["config_name"] = model
@@ -6504,21 +6595,11 @@ def _solo_cached_tokens(event):
 
     Only prompt-side sources are read: a count found under
     completion_tokens_details would be misattributed to the prompt cache.
+    A valid non-negative zero is reported as 0; invalid/negative values are
+    ignored (unknown).
     """
-    for source in (event, event.get("prompt_tokens_details")):
-        if not isinstance(source, dict):
-            continue
-        for key in ("prompt_cache_hit_tokens", "cache_read_input_tokens", "cached_tokens"):
-            raw = source.get(key)
-            if isinstance(raw, bool) or not isinstance(raw, (int, str)):
-                continue
-            try:
-                count = int(raw)
-            except ValueError:
-                continue
-            if count >= 0:
-                return count
-    return None
+    count, reported = trae_usage.cached_tokens_from(event)
+    return count if reported else None
 
 
 def _solo_deltas(resp):
@@ -6583,6 +6664,19 @@ def _solo_deltas(resp):
                 # 用量字段畸形只影响记账（记为 usage_missing），不能把已经
                 # 生成好的正文变成半截断流。
                 usage = None
+            if usage is not None:
+                for key in ("reasoning_tokens", "cache_creation_input_tokens",
+                            "credits", "credit", "original_credits"):
+                    if event.get(key) is not None:
+                        try:
+                            usage[key] = int(event.get(key) or 0)
+                        except (TypeError, ValueError):
+                            pass
+                if event.get("billable") is not None:
+                    usage["billable"] = bool(event.get("billable"))
+                for key in ("prompt_tokens_details", "completion_tokens_details"):
+                    if isinstance(event.get(key), dict):
+                        usage[key] = dict(event[key])
     if not finish_reason:
         raise UpstreamStatus(502, "SOLO stream ended before a finish reason or [DONE]")
     if tool_slots:
@@ -6601,19 +6695,27 @@ def _solo_deltas(resp):
     yield {}, finish_reason, None
     if usage is not None:
         if cached_tokens is not None:
-            usage["prompt_tokens_details"] = {"cached_tokens": cached_tokens}
+            _pdet = usage.get("prompt_tokens_details")
+            _pdet = dict(_pdet) if isinstance(_pdet, dict) else {}
+            _pdet["cached_tokens"] = cached_tokens
+            usage["prompt_tokens_details"] = _pdet
         yield None, None, usage
 
 
-def trae_solo_chat(account, payload, timeout=180):
+def trae_solo_chat(account, payload, timeout=180, session_scope="",
+                   explicit_session=None):
     """Collect the SOLO stream for the Chat Completions and agent endpoints."""
     name = str(payload.get("model") or "deepseek-v4.1-flash").strip()
     model = _routed_solo_key(name) or name.removesuffix("-solo")
     # Validate the account before processing the request, including empty requests.
     trae_accounts.ensure_personal_account(account)
     if _agent_v3_enabled(model):
-        return _trae_agent_v3_chat(account, payload, model, timeout=timeout)
-    body = json.dumps(_solo_body(payload, model), ensure_ascii=False).encode("utf-8")
+        return _trae_agent_v3_chat(account, payload, model, timeout=timeout,
+                                   session_scope=session_scope,
+                                   explicit_session=explicit_session)
+    body = json.dumps(_solo_body(payload, model, session_scope=session_scope,
+                                 explicit_session=explicit_session),
+                      ensure_ascii=False).encode("utf-8")
     try:
         resp = _open_solo_chat(account, body, timeout)
     except urllib.error.HTTPError as exc:
@@ -7018,7 +7120,13 @@ def _terminal_provider_from_payload(payload):
 
 # ---- 用量归一 -------------------------------------------------------------
 def trae_usage_to_openai(usage):
-    """Trae token_usage -> OpenAI usage（标准三字段 + details），原始字段保留。"""
+    """Trae token_usage -> OpenAI usage（标准三字段 + details），原始字段保留。
+
+    Cache counts accept every prompt-side alias (prompt_cache_hit_tokens /
+    cache_read_input_tokens / cached_tokens / prompt_tokens_details.cached_tokens)
+    and merge into prompt_tokens_details instead of overwriting it with a flat
+    zero placeholder.
+    """
     u = usage if isinstance(usage, dict) else {}
 
     def _i(value):
@@ -7030,20 +7138,43 @@ def trae_usage_to_openai(usage):
     prompt = _i(u.get("prompt_tokens"))
     completion = _i(u.get("completion_tokens"))
     total = _i(u.get("total_tokens")) or (prompt + completion)
-    cache_read = _i(u.get("cache_read_input_tokens"))
-    cache_write = _i(u.get("cache_creation_input_tokens"))
-    reasoning = _i(u.get("reasoning_tokens"))
+    cached, reported = trae_usage.cached_tokens_from(u)
+    cache_read = cached if cached is not None else 0
+    pdet_in = u.get("prompt_tokens_details")
+    pdet_in = dict(pdet_in) if isinstance(pdet_in, dict) else {}
+    cdet_in = u.get("completion_tokens_details")
+    cdet_in = dict(cdet_in) if isinstance(cdet_in, dict) else {}
+    cache_write = (_i(u.get("cache_creation_input_tokens"))
+                   or _i(pdet_in.get("cache_creation_input_tokens")))
+    cache_write_present = ("cache_creation_input_tokens" in u
+                           or "cache_creation_input_tokens" in pdet_in)
+    reasoning = max(_i(u.get("reasoning_tokens")),
+                    _i(cdet_in.get("reasoning_tokens")))
+    pdet = dict(pdet_in)
+    if reported:
+        pdet["cached_tokens"] = cache_read
+    else:
+        # Do not fabricate 0% hit rate when upstream did not report cache data.
+        pdet.pop("cached_tokens", None)
+    cdet = dict(cdet_in)
+    cdet["reasoning_tokens"] = reasoning
     out = {
         "prompt_tokens": prompt,
         "completion_tokens": completion,
         "total_tokens": total,
-        "prompt_tokens_details": {"cached_tokens": cache_read},
-        "completion_tokens_details": {"reasoning_tokens": reasoning},
-        # 面板/记账直接可用的 Trae 原生口径
-        "cache_read_input_tokens": cache_read,
-        "cache_creation_input_tokens": cache_write,
+        "completion_tokens_details": cdet,
     }
+    if pdet:
+        out["prompt_tokens_details"] = pdet
+    if reported:
+        out["cache_read_input_tokens"] = cache_read
+    if cache_write_present:
+        out["cache_creation_input_tokens"] = cache_write
     for k, v in u.items():
+        if k in ("prompt_tokens_details", "completion_tokens_details",
+                 "cache_read_input_tokens", "cache_creation_input_tokens",
+                 "cached_tokens", "prompt_cache_hit_tokens"):
+            continue
         out.setdefault(k, v)
     return out
 
@@ -8104,6 +8235,14 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
     agent_v3 = bool(solo_model) and _agent_v3_enabled(model_key)
     body_obj = None
     body_bytes = b""
+    _scope_id = _usage_session_scope_id(usage_ctx)
+    if not _scope_id and session_scope:
+        _scope_id = _usage_session_scope_id({"session_scope": session_scope})
+    _raw_explicit = None
+    if isinstance(session_key, (tuple, list)) and len(session_key) >= 2:
+        _raw_explicit = str(session_key[1] or "") or None
+    elif isinstance(session_key, str) and session_key:
+        _raw_explicit = session_key
     if solo_model:
         enforce_model_context(payload, model, realm)
         if model_key != model:
@@ -8118,7 +8257,8 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
                 usage_ctx["model_key"] = model_key
                 usage_ctx["solo_transport"] = "agent_v3"
         else:
-            body_obj = _solo_body(payload, model_key)
+            body_obj = _solo_body(payload, model_key, session_scope=_scope_id,
+                                  explicit_session=_raw_explicit)
     else:
         body_obj = build_trae_body(payload, None, model_key, realm=realm)
     if not agent_v3:
@@ -8203,7 +8343,9 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
                 # current account credentials in extra.auth_token (image
                 # uploads are cached per (uid, sha256), so repeat builds are cheap).
                 try:
-                    body_obj = _build_agent_v3_body(account, payload, model_key)
+                    body_obj = _build_agent_v3_body(account, payload, model_key,
+                                                    session_scope=_scope_id,
+                                                    explicit_session=_raw_explicit)
                 except trae_agent_v3.AgentV3Error as exc:
                     raise UpstreamStatus(400, str(exc)) from exc
                 except Exception as exc:               # noqa: BLE001
@@ -9186,17 +9328,17 @@ def responses_to_chat(payload):
 def _responses_usage(u):
     if not u:
         return None
-    det = u.get("completion_tokens_details") or {}
-    pdet = u.get("prompt_tokens_details") or {}
+    det = u.get("completion_tokens_details")
+    det = det if isinstance(det, dict) else {}
+    cached, _reported = trae_usage.cached_tokens_from(u)
+    reasoning = trae_usage.nonneg_int(u.get("reasoning_tokens"))
+    if reasoning is None:
+        reasoning = trae_usage.nonneg_int(det.get("reasoning_tokens")) or 0
     return {
         "input_tokens": u.get("prompt_tokens") or 0,
-        "input_tokens_details": {
-            "cached_tokens": u.get("prompt_cache_hit_tokens")
-            or det.get("cached_tokens") or pdet.get("cached_tokens") or 0,
-        },
+        "input_tokens_details": {"cached_tokens": cached or 0},
         "output_tokens": u.get("completion_tokens") or 0,
-        "output_tokens_details": {
-            "reasoning_tokens": det.get("reasoning_tokens") or 0},
+        "output_tokens_details": {"reasoning_tokens": reasoning},
         "total_tokens": u.get("total_tokens") or 0,
     }
 
@@ -11356,10 +11498,19 @@ class Handler(BaseHTTPRequestHandler):
                 enforce_model_context(payload, solo_key, "cn")
         except UpstreamStatus as exc:
             return self._error(exc.status, exc.detail, "invalid_request_error")
-        session_key = extract_session_key(getattr(self, "headers", {}), payload)
-        if session_key:
-            session_key = ("solo", self._key_id_for_usage(), session_key)
-        account = POOL.pick(realm="cn", session_key=session_key) if POOL else None
+        usage_scope = self._key_id_for_usage()
+        raw_session_key = extract_session_key(getattr(self, "headers", {}), payload)
+        session_key = None
+        if raw_session_key:
+            session_key = ("solo", usage_scope, raw_session_key)
+        elif AFFINITY_BY_PREFIX:
+            # Without this, every turn of an ordinary OpenAI conversation went
+            # to a different CN account and the provider prefix cache never hit.
+            _prefix = derive_affinity_key(payload.get("messages"))
+            if _prefix:
+                session_key = ("solo-pfx", usage_scope, _prefix)
+        account = POOL.pick(realm="cn", session_key=session_key,
+                            model=model) if POOL else None
         if not account:
             return self._error(503, "no CN account available", "server_error")
         started = time.monotonic()
@@ -11375,12 +11526,16 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 trae_accounts.ensure_personal_account(account)
                 if use_agent_v3:
-                    body_obj = _build_agent_v3_body(account, payload, model_key)
+                    body_obj = _build_agent_v3_body(
+                        account, payload, model_key, session_scope=usage_scope,
+                        explicit_session=raw_session_key)
                     body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
                     upstream = trae_agent_v3.open_task(_account_view(account), body,
                                                        timeout=180)
                 else:
-                    body = json.dumps(_solo_body(payload, model_key),
+                    body = json.dumps(_solo_body(payload, model_key,
+                                                 session_scope=usage_scope,
+                                                 explicit_session=raw_session_key),
                                       ensure_ascii=False).encode("utf-8")
                     upstream = _open_solo_chat(account, body, 180)
             except (trae_agent_v3.AgentV3Error, SoloRequestError, SoloImageError) as exc:
@@ -11489,7 +11644,9 @@ class Handler(BaseHTTPRequestHandler):
                     self._sse_end()
             return
         try:
-            result = trae_solo_chat(account, {**payload, "model": model})
+            result = trae_solo_chat(account, {**payload, "model": model},
+                                    session_scope=usage_scope,
+                                    explicit_session=raw_session_key)
         except (trae_agent_v3.AgentV3Error, SoloRequestError, SoloImageError) as exc:
             return self._error(400, str(exc), "invalid_request_error")
         except TerminalProviderError as exc:

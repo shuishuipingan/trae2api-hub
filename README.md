@@ -496,6 +496,13 @@ TRAE_AGENT_V3_MAX_TOTAL_IMAGE_BYTES=20971520
 
 三个入口均支持该模型：`/v1/chat/completions`（流式增量 / 非流式）、`/v1/responses`、`/v1/messages`（Anthropic Messages），以及 `/v1/agent/chat` 与账号「测试」。旧 SOLO `llm_utils_chat` 通道继续服务其他 CN 模型；`TRAE_SOLO_MAX_IMAGE_BYTES` / `TRAE_SOLO_MAX_TOTAL_IMAGE_BYTES` 仍只作用于旧 SOLO 通道。
 
+### 缓存命中与积分消耗
+
+- **旧 SOLO**：请求体带稳定的 `session_id`（按 API Key + 显式会话 ID，缺省用首条 user 消息派生）和每请求唯一的 `request_id`。Trae 按 `session_id` 归组多轮用量；不带它时每轮都会被当成新对话，prompt cache 无法连续命中、用量明细也会碎成多条。
+- **账号粘性**：Chat Completions / Agent 的 SOLO 请求在没有显式 session id 时也会用前两条消息前缀做账号亲和（默认 `QD_AFFINITY_BY_PREFIX=1`），避免同一对话在多账号间轮转导致缓存失效；显式 session id 仍按 API Key 隔离。
+- **Agent v3**：同一对话复用稳定 `conversation_id`（按 API Key + 对话派生），`session_id` 每轮仍新生成；`render_context.variables.current_time` 固定为当日零点（`date` 仍随日期变化），避免秒级时间戳出现在长 transcript 之前破坏前缀缓存。
+- **命中口径**：只读 prompt 侧字段（`prompt_cache_hit_tokens` / `cache_read_input_tokens` / `cached_tokens` / `prompt_tokens_details.cached_tokens`），不把 `completion_tokens_details` 当命中；多个别名同时存在时取有效正值。上游未报缓存字段时保持「未知」（`cached_reported=false`），不伪造 0% 命中；显式的有效 0 仍记为 0。
+
 ### 跨设备 / 跨账号
 
 每个账号需要自己有效的 accessToken，以及该账号登录设备的：

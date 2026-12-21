@@ -1,3 +1,19 @@
+## [1.13.1] - 2026-12-22
+
+### 修复：缓存命中与积分消耗审计
+
+- **旧 SOLO `llm_utils_chat` 补会话/请求标识**：请求体现在带稳定的 `session_id`（API Key 作用域 + 显式会话 ID，缺省用首条 user 消息；同一对话跨轮次、工具回灌、重试保持不变）和每请求唯一的 `request_id`。此前两者都缺失，Trae 把每轮当成新对话，前缀缓存不连续且用量明细碎片化。
+- **SOLO Chat / Agent 增加前缀账号亲和**：没有显式 session id 时按前两条消息前缀 + API Key 作用域粘住同一账号（与 raw 通道一致），不再每轮在多账号间轮转导致 prompt cache 失效；显式会话 ID 仍然优先并保持按 Key 隔离。
+- **Agent v3 前缀缓存稳定性**：同一对话复用稳定的 `conversation_id`（按作用域 + 显式会话/首条用户消息派生；`session_id` 每轮新生成），`render_context.variables.current_time` 固定为当日零点（`date` 仍按当天），避免秒级动态时间出现在长 transcript 前导致整段前缀缓存失效。
+- **缓存命中解析统一**：新增 `trae_usage.py`，只从 prompt 侧字段（`prompt_cache_hit_tokens` / `cache_read_input_tokens` / `cached_tokens` / `prompt_tokens_details` 内同名字段）提取命中数；忽略 `completion_tokens_details` 中同名计数；非法/负数/布尔/小数视为未知；同一 usage 同时存在占位 0 与真实嵌套值时取最大值，不再让占位 0 覆盖真实命中。
+- **不再伪造 0% 命中**：`trae_usage_to_openai()` 在上游未报任何有效 cache 字段时不再写入 `prompt_tokens_details.cached_tokens = 0` / `cache_read_input_tokens = 0`；显式有效 0 仍按已知 0 记录。OpenAI usage、Responses `input_tokens_details`、Anthropic `cache_read_input_tokens` 与统计层口径一致。
+- **Agent v3 / SOLO 用量保留与合并**：Agent v3 `token_usage` 保留全部缓存别名（含 `cached_tokens` / `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` / 嵌套 details）、`credits`、`billable`、思考 token，并合并同一响应里多个 `token_usage` 帧而不是后帧覆盖前帧；SOLO `token_usage` 同步保留 reasoning/cache 创建/credits 等字段，流式与非流式记账一致。
+
+### 验证
+
+- 新增 `test_cache_accounting.py`（10 项）：多别名/嵌套/占位 0 覆盖/非法值/仅 completion 侧字段的缓存解析矩阵；OpenAI / Responses / Anthropic 出站命中口径；SOLO 与 Agent v3 的 `session_id` / `conversation_id` / `request_id` 稳定性及同日前缀字节稳定。
+- 本地完整回归：核心 253、单元 373、用量 64、HTTP 115、SOLO 52、打包 67、面板 57/29 全部通过。
+
 ## [1.13.0] - 2026-12-21
 
 ### 新增

@@ -162,7 +162,7 @@ def main():
     solo_calls = []
     mode = {"fail": False}
 
-    def fake_solo(account, payload):
+    def fake_solo(account, payload, **kwargs):
         solo_calls.append({"uid": getattr(account, "uid", ""),
                            "model": payload.get("model"),
                            "stream": bool(payload.get("stream"))})

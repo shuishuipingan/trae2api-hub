@@ -20,6 +20,8 @@
 import json
 import os
 import time
+
+import trae_usage
 import uuid
 
 # ---------------------------------------------------------------------------
@@ -378,24 +380,27 @@ def chat_usage_to_anthropic(usage):
     u = usage if isinstance(usage, dict) else {}
     details = u.get("completion_tokens_details")
     details = details if isinstance(details, dict) else {}
-    pdet = u.get("prompt_tokens_details")
-    pdet = pdet if isinstance(pdet, dict) else {}
     def _int(v):
         try:
             return int(v or 0)
         except (TypeError, ValueError):
             return 0
     prompt = max(0, _int(u.get("prompt_tokens")))
-    cached = _int(u.get("prompt_cache_hit_tokens")) or _int(
-        details.get("cached_tokens")) or _int(pdet.get("cached_tokens"))
-    cached = max(0, min(cached, prompt))
+    # Cache counts are prompt-side only (never completion_tokens_details).
+    # Accept prompt_cache_hit_tokens / cache_read_input_tokens / cached_tokens
+    # and the nested prompt_tokens_details.cached_tokens alias.
+    cached, _reported = trae_usage.cached_tokens_from(u)
+    cached = max(0, min(cached or 0, prompt))
+    reasoning = trae_usage.nonneg_int(u.get("reasoning_tokens"))
+    if reasoning is None:
+        reasoning = trae_usage.nonneg_int(details.get("reasoning_tokens")) or 0
     return {
         "input_tokens": max(0, prompt - cached),
         "cache_read_input_tokens": cached,
         "cache_creation_input_tokens": 0,
         "output_tokens": max(0, _int(u.get("completion_tokens"))),
         "output_tokens_details": {
-            "reasoning_tokens": max(0, _int(details.get("reasoning_tokens")))},
+            "reasoning_tokens": max(0, reasoning)},
     }
 
 

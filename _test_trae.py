@@ -1315,7 +1315,7 @@ def test_solo_channel():
             real_chat = solo_chat
             try:
                 proxy.POOL = _FakePool()
-                proxy.trae_solo_chat = lambda acc, payload: {
+                proxy.trae_solo_chat = lambda acc, payload, **kwargs: {
                     "content": "", "reasoning": "",
                     "tool_calls": [{"index": 0, "id": "call_1", "type": "function",
                                     "function": {"name": "get_weather",

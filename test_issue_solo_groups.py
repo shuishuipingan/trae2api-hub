@@ -234,8 +234,15 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
         sid = "fixture-session"
         with mock.patch.object(P, "POOL", pool):
             self.entry["id"] = "fixture-key-a"
-            self.assertEqual(picked(chat, metadata="ignored"), first.uid)
-            self.assertEqual(picked(agent), second.uid)
+            # Same implicit conversation (first user message prefix) sticks to
+            # one account even without any explicit session id.
+            self.assertEqual(picked(chat), first.uid)
+            self.assertEqual(picked(agent), first.uid)
+            # A different conversation prefix still rotates to the next account.
+            self.assertEqual(picked(chat, messages=[{"role": "user", "content": "another topic"}]),
+                             second.uid)
+            # Explicit session ids keep precedence and are isolated per API key.
+            pool._weights.clear()
             self.assertEqual(picked(chat, headers={"X-Session-Id": sid}), first.uid)
             self.assertEqual(picked(agent, session_id=sid), first.uid)
             self.entry["id"] = "fixture-key-b"

@@ -359,7 +359,7 @@ _orig_solo = getattr(P, "trae_solo_chat", None)
 
 # ---- 9) 成功：usage=None ----
 reset()
-P.trae_solo_chat = lambda account, payload: {
+P.trae_solo_chat = lambda account, payload, **kwargs: {
     "content": "solo-ok", "reasoning": "", "tool_calls": [],
     "finish_reason": "stop", "usage": None,      # 关键：上游没给 usage
 }
@@ -391,7 +391,7 @@ check("9 SOLO token 记 0（未知）",
 
 # ---- 10) 失败：上游抛错 ----
 reset()
-def _boom(account, payload):
+def _boom(account, payload, **kwargs):
     raise RuntimeError("solo upstream down")
 P.trae_solo_chat = _boom
 base, httpd, th = _serve()
