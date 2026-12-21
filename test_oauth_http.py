@@ -1,6 +1,7 @@
 """Browser OAuth HTTP integration: ephemeral loopback servers and fake upstream only."""
 import contextlib
 import copy
+import http.client
 import json
 import os
 import tempfile
@@ -60,14 +61,25 @@ class OAuthHTTP(unittest.TestCase):
         headers = {"Content-Type": "application/json"}
         if token:
             headers["X-Panel-Token"] = token
-        request = urllib.request.Request(self.base+path,
-                   data=None if body is None else json.dumps(body).encode(), headers=headers)
-        try:
-            response = urllib.request.urlopen(request, timeout=8)
-        except urllib.error.HTTPError as error:
-            response = error
-        with response:
-            return response.status, json.loads(response.read()), response.headers
+        last = None
+        for attempt in range(3):
+            request = urllib.request.Request(self.base+path,
+                       data=None if body is None else json.dumps(body).encode(), headers=headers)
+            try:
+                try:
+                    response = urllib.request.urlopen(request, timeout=8)
+                except urllib.error.HTTPError as error:
+                    response = error
+                with response:
+                    return response.status, json.loads(response.read()), response.headers
+            except (ConnectionAbortedError, ConnectionResetError,
+                    http.client.RemoteDisconnected) as exc:
+                # Windows loopback can reset a fresh connection (WinError 10053)
+                # when many ephemeral servers run back-to-back in one process.
+                last = exc
+                if attempt < 2:
+                    time.sleep(0.05)
+        raise last
 
     def start(self, realm="cn"):
         status, doc, headers = self.request("/accounts/login/start", {"realm": realm}, self.token)

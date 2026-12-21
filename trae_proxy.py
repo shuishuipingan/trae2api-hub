@@ -56,6 +56,7 @@ import uuid
 import subprocess
 
 import trae_accounts
+import trae_agent_v3
 import trae_agents
 import trae_anthropic
 import trae_catalog
@@ -88,7 +89,7 @@ except Exception:                           # ImportError / 语法错误都回�
 
 TRAE_CLIENT_SOURCE = "trae_client" if _trae_client is not None else "embedded"
 
-VERSION = "1.12.0"
+VERSION = "1.13.0"
 
 SOLO_MODEL_ALIASES = {
     "Seed-Code": "Doubao-Seed-Code",
@@ -156,6 +157,137 @@ def _routed_solo_key(model):
 def solo_function_for(model):
     """Select the SOLO function for a canonical upstream model key."""
     return "solo_agent_remote" if model in SOLO_AGENT_ONLY else "solo_work_lite"
+
+# Models whose primary CN transport is agent-v3 POST /api/agent/v3/create_agent_task
+# (Max profile: ~1M context, 128000 output, vision, native MCP tools).  The old
+# SOLO llm_utils_chat path stays available as a degraded fallback and is used
+# when TRAE_AGENT_V3_DISABLE=1.
+AGENT_V3_MODELS = {"deepseek-v4.1-flash-1214"}
+
+
+def _agent_v3_enabled(model):
+    """Whether a CN SOLO model should use the agent-v3 create_agent_task path."""
+    if os.environ.get("TRAE_AGENT_V3_DISABLE", "").strip().lower() in ("1", "true", "yes", "on"):
+        return False
+    name = str(model or "").strip()
+    if not name:
+        return False
+    key = _routed_solo_key(name) or name.removesuffix("-solo")
+    if key in AGENT_V3_MODELS:
+        return True
+    try:
+        meta = catalog_meta_for(key, "cn") or {}
+    except Exception:                                  # noqa: BLE001
+        meta = {}
+    return str(meta.get("solo_transport") or "").strip().lower() == "agent_v3"
+
+
+def _agent_v3_effort(payload, model_key):
+    """Normalized Trae-native reasoning level for the agent-v3 task body."""
+    try:
+        meta = catalog_meta_for(model_key, "cn") or {}
+    except Exception:                                  # noqa: BLE001
+        meta = {}
+    native = native_effort_options(meta)
+    if not native and model_key in AGENT_V3_MODELS:
+        native = ["light", "high", "extra_high"]
+    requested = requested_effort(payload)
+    if requested:
+        value, _note = normalize_reasoning_effort(requested, meta)
+        if value == "none":
+            return None
+        if value and (not native or value in native):
+            return value
+        if model_key in AGENT_V3_MODELS and not native_effort_options(meta):
+            mapped = {"low": "light", "medium": "high", "high": "high",
+                      "xhigh": "extra_high", "max": "extra_high"}.get(
+                          str(value or requested).strip().lower())
+            if mapped:
+                return mapped
+    cfg = _thinking_config(meta)
+    default_native = str(cfg.get("default_level") or "").strip()
+    if default_native and (not native or default_native in native):
+        return default_native
+    if native:
+        return native[1] if len(native) > 1 else native[0]
+    return "high"
+
+
+def _build_agent_v3_body(account, payload, model_key):
+    """Build the create_agent_task body, uploading current-turn images as account."""
+    return trae_agent_v3.build_task_body(
+        _account_view(account), payload, model_key,
+        effort=_agent_v3_effort(payload, model_key))
+
+
+def _agent_v3_delta_stream(resp, allowed_names=None):
+    """Map agent-v3 SSE onto the gateway's SOLO-style delta tuples/errors."""
+    try:
+        for item in trae_agent_v3.iter_deltas(resp, allowed_names=allowed_names):
+            yield item
+    except trae_agent_v3.AgentV3RemoteError as exc:
+        terminal = _terminal_provider_code(exc.code)
+        if terminal is not None:
+            raise terminal from exc
+        status, detail, _kind = trae_error_status(exc.code, exc.message)
+        raise UpstreamStatus(status, detail) from exc
+    except trae_agent_v3.AgentV3EmptyResponse as exc:
+        raise UpstreamStatus(502, "agent-v3 upstream: %s" % str(exc)[:300]) from exc
+
+
+def _trae_agent_v3_chat(account, payload, model_key, timeout=180):
+    """Buffered agent-v3 turn for non-stream callers and /v1/agent/chat."""
+    trae_accounts.ensure_personal_account(account)
+    body_obj = _build_agent_v3_body(account, payload, model_key)
+    body_bytes = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+    try:
+        resp = trae_agent_v3.open_task(_account_view(account), body_bytes, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        code = int(exc.code)
+        try:
+            raw = exc.read(64 * 1024)
+        finally:
+            try:
+                exc.close()
+            except Exception:                          # noqa: BLE001
+                pass
+        detail = raw[:800].decode("utf-8", "replace")
+        obj = _trae_json_or_none(raw)
+        if obj is not None:
+            terminal = _terminal_provider_from_payload(obj)
+            if terminal is not None:
+                raise terminal from exc
+            biz = obj.get("code")
+            if biz not in (None, 0, "0"):
+                st, msg, _kind = trae_error_status(biz, obj.get("message") or detail)
+                raise UpstreamStatus(st, msg) from exc
+        if code in (400, 422):
+            raise UpstreamStatus(code, detail or ("agent-v3 HTTP %s" % code)) from exc
+        raise RuntimeError("agent-v3 HTTP %s: %s" % (code, detail[:800])) from exc
+    text, reasoning, calls, usage, finish = [], [], [], None, "stop"
+    allowed_names = _tool_names_from_payload(payload)
+    try:
+        for delta, reason, counts in _agent_v3_delta_stream(resp, allowed_names=allowed_names):
+            if delta:
+                if "content" in delta:
+                    text.append(delta["content"])
+                if "reasoning_content" in delta:
+                    reasoning.append(delta["reasoning_content"])
+                if "tool_calls" in delta:
+                    calls = delta["tool_calls"]
+            if counts is not None:
+                usage = counts
+            if reason:
+                finish = reason
+    finally:
+        try:
+            resp.close()
+        except Exception:                              # noqa: BLE001
+            pass
+    usage_out = trae_usage_to_openai(usage) if usage else {}
+    return {"content": "".join(text), "reasoning": "".join(reasoning),
+            "tool_calls": calls, "finish_reason": finish,
+            "usage": usage_out, "model": model_key}
 
 
 CURRENT_REALM = os.environ.get("TRAE_PROXY_DEFAULT_REALM", "cn")
@@ -6479,6 +6611,8 @@ def trae_solo_chat(account, payload, timeout=180):
     model = _routed_solo_key(name) or name.removesuffix("-solo")
     # Validate the account before processing the request, including empty requests.
     trae_accounts.ensure_personal_account(account)
+    if _agent_v3_enabled(model):
+        return _trae_agent_v3_chat(account, payload, model, timeout=timeout)
     body = json.dumps(_solo_body(payload, model), ensure_ascii=False).encode("utf-8")
     try:
         resp = _open_solo_chat(account, body, timeout)
@@ -6833,6 +6967,8 @@ TRAE_ERROR_MAP = {
     4008: (429, "quota_exceeded"),   # 免费额度用尽，不是 4015 风控
     4011: (429, "rate_limited"),     # 上游限流：终止本次请求并短暂冷却账号
     4023: (400, "model_unknown"),    # 模型未知 -> 用 model_list 的 name
+    4026: (400, "context_length_exceeded"),  # agent-v3: prompt exceeds ~1M
+    4000104: (400, "invalid_request"),       # agent-v3: inserted document too large
 }
 
 
@@ -7965,30 +8101,45 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
                 usage_ctx["realm_reason"] = auto_realm_reason(model, realm)
     # Both transports share account selection, quota guards and the lifetime of the slot.
     model_key = solo_model or trae_catalog.resolve_upstream_key(model, realm=realm)
+    agent_v3 = bool(solo_model) and _agent_v3_enabled(model_key)
+    body_obj = None
+    body_bytes = b""
     if solo_model:
         enforce_model_context(payload, model, realm)
         if model_key != model:
             enforce_model_context(payload, model_key, realm)
-        body_obj = _solo_body(payload, model_key)
+        if agent_v3:
+            # Agent-v3 bodies are built per selected account because image
+            # uploads must use the same account that executes the task.
+            if usage_ctx is not None:
+                usage_ctx["effort_requested"] = requested_effort(payload)
+                usage_ctx["effort"] = _agent_v3_effort(payload, model_key)
+                usage_ctx["realm"] = realm
+                usage_ctx["model_key"] = model_key
+                usage_ctx["solo_transport"] = "agent_v3"
+        else:
+            body_obj = _solo_body(payload, model_key)
     else:
         body_obj = build_trae_body(payload, None, model_key, realm=realm)
-    body_bytes = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
-    if usage_ctx is not None:
-        usage_ctx["effort_requested"] = requested_effort(payload)
-        _params = body_obj.get("parameters") or {}
-        # Built-in Trae models receive reasoning_effort_level; external ones
-        # reasoning_effort. Reading only the latter left the usage log empty.
-        usage_ctx["effort"] = (_params.get("reasoning_effort_level")
-                            or _params.get("reasoning_effort"))
-        usage_ctx["realm"] = realm
-        usage_ctx["model_key"] = model_key
+    if not agent_v3:
+        body_bytes = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+        if usage_ctx is not None:
+            usage_ctx["effort_requested"] = requested_effort(payload)
+            _params = body_obj.get("parameters") or {}
+            # Built-in Trae models receive reasoning_effort_level; external ones
+            # reasoning_effort. Reading only the latter left the usage log empty.
+            usage_ctx["effort"] = (_params.get("reasoning_effort_level")
+                                or _params.get("reasoning_effort"))
+            usage_ctx["realm"] = realm
+            usage_ctx["model_key"] = model_key
 
     session_scope = session_scope or (usage_ctx or {}).get("session_scope")
     if not session_key:
-        session_key = derive_affinity_key(body_obj.get("messages"))
+        _affinity_msgs = payload.get("messages") if agent_v3 else body_obj.get("messages")
+        session_key = derive_affinity_key(_affinity_msgs)
         if session_key and AFFINITY_DEBUG:
             log("affinity: derived %s for %d msgs"
-                % (session_key, len(body_obj.get("messages") or [])))
+                % (session_key, len(_affinity_msgs or [])))
     if session_key and session_scope:
         # Affinity is per caller: two API keys that happen to use the same
         # conversation id (or the same prompt prefix) must not be able to pin
@@ -8047,8 +8198,26 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
 
         while True:
             terminal = None
+            if agent_v3:
+                # Rebuild per attempt: a refreshed token or a retry needs the
+                # current account credentials in extra.auth_token (image
+                # uploads are cached per (uid, sha256), so repeat builds are cheap).
+                try:
+                    body_obj = _build_agent_v3_body(account, payload, model_key)
+                except trae_agent_v3.AgentV3Error as exc:
+                    raise UpstreamStatus(400, str(exc)) from exc
+                except Exception as exc:               # noqa: BLE001
+                    raise UpstreamStatus(
+                        502, "agent-v3 request preparation failed: %s" % str(exc)[:300]) from exc
+                body_bytes = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+                if usage_ctx is not None:
+                    usage_ctx["effort"] = (body_obj.get("reasoning_effort_level")
+                                           or usage_ctx.get("effort"))
             try:
-                if solo_model:
+                if agent_v3:
+                    resp = trae_agent_v3.open_task(_account_view(account), body_bytes,
+                                                   timeout=180)
+                elif solo_model:
                     resp = _open_solo_chat(account, body_bytes, timeout=180)
                 elif _trae_client is not None and hasattr(_trae_client, "open_chat"):
                     resp = trae_open_chat(account, realm, body_obj, timeout=600)
@@ -8388,6 +8557,16 @@ def iter_inner_sse(resp, holder=None, allowed_names=None):
                 ).encode("utf-8")
 
     if holder.get("solo_model"):
+        if _agent_v3_enabled(holder.get("solo_model")):
+            try:
+                for delta, finish, usage in _agent_v3_delta_stream(resp, allowed_names=allowed):
+                    if usage is not None:
+                        usage = trae_usage_to_openai(usage)
+                        holder["usage"] = usage
+                    yield frame(delta, finish, usage)
+            except (OSError, http.client.HTTPException, ValueError, TypeError) as exc:
+                raise UpstreamStatus(502, "agent-v3 stream interrupted: %s" % exc) from exc
+            return
         try:
             for delta, finish, usage in _solo_deltas(resp):
                 if usage is not None:
@@ -11188,22 +11367,34 @@ class Handler(BaseHTTPRequestHandler):
         # Chat Completions streams incrementally; the explicit agent endpoint and
         # every other caller keep the buffered replay. Bare Handler instances
         # (self tests) have no path and therefore stay on the buffered path.
+        model_key = solo_key or model
+        use_agent_v3 = _agent_v3_enabled(model_key)
         if payload.get("stream") and str(getattr(self, "path", "")).split("?", 1)[0] in (
                 "/v1/chat/completions", "/chat/completions"):
+            body_obj = None
             try:
                 trae_accounts.ensure_personal_account(account)
-                body = json.dumps(_solo_body(payload, solo_key or model),
-                                  ensure_ascii=False).encode("utf-8")
-                upstream = _open_solo_chat(account, body, 180)
-            except (SoloRequestError, SoloImageError) as exc:
+                if use_agent_v3:
+                    body_obj = _build_agent_v3_body(account, payload, model_key)
+                    body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+                    upstream = trae_agent_v3.open_task(_account_view(account), body,
+                                                       timeout=180)
+                else:
+                    body = json.dumps(_solo_body(payload, model_key),
+                                      ensure_ascii=False).encode("utf-8")
+                    upstream = _open_solo_chat(account, body, 180)
+            except (trae_agent_v3.AgentV3Error, SoloRequestError, SoloImageError) as exc:
                 return self._error(400, str(exc), "invalid_request_error")
             except Exception as exc:
                 record_error(model, 502, str(exc)[:200],
                              elapsed_ms=int((time.monotonic()-started)*1000))
-                return self._error(502, "Trae SOLO upstream failed: %s" % exc,
+                label = "agent-v3" if use_agent_v3 else "Trae SOLO"
+                return self._error(502, "%s upstream failed: %s" % (label, exc),
                                    "upstream_error")
-            holder = {"requested_model": model, "solo_model": solo_key or model,
+            holder = {"requested_model": model, "solo_model": model_key,
                       "account": account}
+            if use_agent_v3:
+                holder["agent_v3_effort"] = (body_obj or {}).get("reasoning_effort_level")
 
             def _http_error(exc):
                 _note_provider_terminal(account, exc, model)
@@ -11214,11 +11405,15 @@ class Handler(BaseHTTPRequestHandler):
                     "message": msg, "type": kind, "code": exc.provider_code}})
 
             def _account_usage():
+                extra = {}
+                if use_agent_v3:
+                    extra = {"effort_requested": requested_effort(payload),
+                             "effort": holder.get("agent_v3_effort")}
                 record_usage(model, holder.get("usage"), stream=True,
                              elapsed_ms=int((time.monotonic()-started)*1000),
                              account=account.uid, key_id=self._key_id_for_usage(),
                              fp=prompt_fingerprint(payload.get("messages")),
-                             request_id=request_id)
+                             request_id=request_id, **extra)
 
             frames = iter_inner_sse(upstream, holder=holder)
             try:
@@ -11295,7 +11490,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             result = trae_solo_chat(account, {**payload, "model": model})
-        except (SoloRequestError, SoloImageError) as exc:
+        except (trae_agent_v3.AgentV3Error, SoloRequestError, SoloImageError) as exc:
             return self._error(400, str(exc), "invalid_request_error")
         except TerminalProviderError as exc:
             # 4008 quota / 4011 rate limit / 4015/4019 risk keep their business code
@@ -11307,13 +11502,23 @@ class Handler(BaseHTTPRequestHandler):
             msg, kind = _upstream_status_message(exc)
             return self._json(exc.status, {"error": {
                 "message": msg, "type": kind, "code": exc.provider_code}})
+        except UpstreamStatus as exc:
+            status = _to_int_status(exc.status)
+            record_error(model, status, str(exc.detail)[:200],
+                         elapsed_ms=int((time.monotonic()-started)*1000))
+            msg, etype = friendly_upstream_error(status, exc.detail)
+            return self._error(status, msg, etype)
         except Exception as exc:
             record_error(model, 502, str(exc)[:200],
                          elapsed_ms=int((time.monotonic()-started)*1000))
-            return self._error(502, "Trae SOLO upstream failed: %s" % exc, "upstream_error")
+            label = "agent-v3" if use_agent_v3 else "Trae SOLO"
+            return self._error(502, "%s upstream failed: %s" % (label, exc), "upstream_error")
         effort_requested = requested_effort(payload)
-        effort_sent = normalize_reasoning_effort(
-            effort_requested, catalog_meta_for(model, "cn"))[0]
+        if use_agent_v3:
+            effort_sent = _agent_v3_effort(payload, model_key)
+        else:
+            effort_sent = normalize_reasoning_effort(
+                effort_requested, catalog_meta_for(model, "cn"))[0]
         record_usage(model, result.get("usage"), stream=bool(payload.get("stream")),
                      elapsed_ms=int((time.monotonic()-started)*1000),
                      account=account.uid, key_id=self._key_id_for_usage(),
@@ -11911,7 +12116,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(_st, blocked,
                                    "quota_exceeded" if _st == 429
                                    else "invalid_request_error")
-            upstream, account, _ = open_upstream(
+            solo_key = _routed_solo_key(
+                chat_req.get("model") or model) if req_realm == "cn" else None
+            # Anthropic keeps the raw transport for ordinary models (existing
+            # contract); only the agent-v3-only Max models need this channel.
+            if solo_key and not _agent_v3_enabled(solo_key):
+                solo_key = None
+            if solo_key:
+                holder["solo_model"] = solo_key
+            opener = partial(open_upstream, solo_model=solo_key) if solo_key else open_upstream
+            upstream, account, _ = opener(
                 chat_req, session_key=session_key, target_realm=req_realm,
                 usage_ctx=usage_ctx)
             # #26：记录实际出口（自动路由后可能与 req_realm 不同）→ 响应头可见
@@ -11920,6 +12134,12 @@ class Handler(BaseHTTPRequestHandler):
             holder["account"] = account
         except TerminalProviderError as exc:
             return self._terminal_provider_error(exc, model, t_start)
+        except UpstreamStatus as exc:
+            status = _to_int_status(exc.status)
+            record_error(model, status, exc.detail,
+                         elapsed_ms=int((time.time() - t_start) * 1000))
+            msg, etype = friendly_upstream_error(status, exc.detail)
+            return self._error(status, msg, etype)
         except QuotaBlocked as exc:
             record_error(model, 429, exc.message[:200],
                          elapsed_ms=int((time.time() - t_start) * 1000))

@@ -124,21 +124,22 @@ class SoloTransport(_TransportFixture, unittest.TestCase):
         self.assert_request(SEED, AGENT)
 
     def test_1214_omits_config_name_and_routes_to_agent_remote(self):
-        """DeepSeek-V4.1-Flash-1214：SOLO 接口不接受 config_name（带上即 4001）。"""
+        """Legacy fallback path for 1214 (TRAE_AGENT_V3_DISABLE=1): no config_name."""
         key = "deepseek-v4.1-flash-1214"
-        for alias in (key, "DeepSeek-V4.1-Flash-1214"):
-            with self.subTest(alias=alias):
-                result = P.trae_solo_chat(ACCOUNT, {"model": alias, "messages": MESSAGES})
-                req = self.requests[-1]
-                body = json.loads(req.data)
-                self.assertEqual(body["function"], AGENT)      # 走 solo_agent_remote
-                self.assertEqual(body["model"], key)
-                self.assertNotIn("config_name", body)          # 唯独它不能带
-                self.assertEqual(result["model"], key)
-        # 对照：兄弟模型仍必须带 config_name
-        P.trae_solo_chat(ACCOUNT, {"model": "DeepSeek-V4.1-Flash", "messages": MESSAGES})
-        sibling = json.loads(self.requests[-1].data)
-        self.assertEqual(sibling["config_name"], "deepseek-v4.1-flash")
+        with mock.patch.dict(os.environ, {"TRAE_AGENT_V3_DISABLE": "1"}):
+            for alias in (key, "DeepSeek-V4.1-Flash-1214"):
+                with self.subTest(alias=alias):
+                    result = P.trae_solo_chat(ACCOUNT, {"model": alias, "messages": MESSAGES})
+                    req = self.requests[-1]
+                    body = json.loads(req.data)
+                    self.assertEqual(body["function"], AGENT)      # 走 solo_agent_remote
+                    self.assertEqual(body["model"], key)
+                    self.assertNotIn("config_name", body)          # 唯独它不能带
+                    self.assertEqual(result["model"], key)
+            # 对照：兄弟模型仍必须带 config_name
+            P.trae_solo_chat(ACCOUNT, {"model": "DeepSeek-V4.1-Flash", "messages": MESSAGES})
+            sibling = json.loads(self.requests[-1].data)
+            self.assertEqual(sibling["config_name"], "deepseek-v4.1-flash")
 
 
 class SoloHTTP(_TransportFixture, unittest.TestCase):

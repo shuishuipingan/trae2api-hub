@@ -768,13 +768,15 @@
    "is_default": false,
    "custom_config": "{\"apply_file_path\":true,\"enable_invalid_json_hint\":true,\"is_new_pe\":true,\"native_function_call\":true,\"use_v2_process\":true}",
    "display_name": "DeepSeek-V4.1-Flash-1214",
-   "prompt_max_tokens": 936000,
+   "prompt_max_tokens": 872000,
    "context_window_size": {
     "max": [
      1000000
     ],
-    "default": 116000
+    "default": 1000000
    },
+   "solo_transport": "agent_v3",
+   "solo_function": "solo_agent",
    "is_new": false,
    "is_beta": false,
    "core_memory_enable_type": "Disable",
@@ -920,15 +922,15 @@
    "is_internal_usage_limit": null,
    "is_l4_repo_restricted": null,
    "hot_info": null,
-   "max_tokens": 64000,
-   "max_turn": 70,
+   "max_tokens": 128000,
+   "max_turn": 100000,
    "custom_model_type": null,
    "enable_show_widget": null,
    "enable_todo_thought_extract": null,
    "todo_thought_extract_threshold": null,
    "reasoning_effort_options": null,
    "context_window_tokens": {
-    "dev": 116000,
+    "dev": 1000000,
     "max": 1000000
    },
    "reasoning_effort_config": {
@@ -943,9 +945,12 @@
    "upstream_key": "deepseek-v4.1-flash-1214",
    "key": "deepseek-v4.1-flash-1214",
    "groups": [
-    "solo_agent"
+    "solo_agent",
+    "solo_agent_remote"
    ],
-   "context_window": 116000,
+   "solo_transport": "agent_v3",
+   "solo_function": "solo_agent",
+   "context_window": 1000000,
    "context_window_max": 1000000,
    "thinking": {
     "supported": true,

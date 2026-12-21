@@ -1,3 +1,22 @@
+## [1.13.0] - 2026-12-21
+
+### 新增
+
+- #35：接入官方 agent-v3 通道（`POST https://api5-normal.mchost.guru/api/agent/v3/create_agent_task`），`deepseek-v4.1-flash-1214`（显示名 `DeepSeek-V4.1-Flash-1214`）默认走该通道，获得 1,000,000 上下文、128,000 最大输出、原生工具调用与图片输入。旧 SOLO `llm_utils_chat` 降级路保留（`TRAE_AGENT_V3_DISABLE=1` 可强制回退）。
+- 请求体按 Trae 客户端协议做 AES-256-GCM 加密：`key = BASE_KEY` 前 8 字节与随机 `x-request-pin` 盐异或，`x-requested-at` 作 AAD；新增纯 Python AEAD 实现（通过 NIST 向量与随机交叉校验），本地有 `cryptography`/`pycryptodome` 时自动加速。
+- 原生 MCP 工具声明：客户端的函数工具转换为 `mcp_tool_list`（`server_name: client`、`full_label: client_<name>`、`input_schema`）与 `mcp_tool_name`；上游 `run_mcp` 包装（含分片参数、`client_<name>` 标签）还原为 OpenAI `tool_calls`，支持并行与工具结果回灌。
+- 图片输入：按官方 IDE 三步流程（`get_resource_upload_url` → `PUT` 带 `Content-CRC32` → `commit_resource_upload_result`）以执行任务的同一账号上传，按 `(uid, sha256)` 缓存 `image_id`（`override_resource_id` 优先）。支持 PNG / JPEG / WebP / GIF 内联 data URL。
+- 历史图片与本轮新图隔离：只把末尾连续 `role=user` 消息段内的图片保留 `[Image #N]` 并放进 `user_input.messages` / `query`；更早轮次、assistant/tool 消息内的图片只保留文字占位 `[历史图片（早前轮次已发过，本轮未重新附上）]`，不再上传、不重传。纯文字续轮、工具结果回灌轮次均不会把旧图当新图。
+- 模板变量与字段对齐：`agent_type=function=solo_agent`、`mode_type=2`、`is_solo_mode=true`、`session_type=side_chat`、`permission_profile_id=auto_approval`、`reasoning_effort_level` 归一化（`light`/`high`/`extra_high`）、`extra={auth_token, user_scope:"marscode"}`；固定关闭 `enable_chat_memory_user_config` 与 `enable_cloud_memory_client_config`，避免大上下文被 `chat_memory` 挂起后静默 `task_completion=false`。
+- 通道接线：`/v1/chat/completions`（流式增量 / 非流式）、`/v1/agent/chat`、`/v1/responses`、`/v1/messages`（Anthropic）及账号「测试」探针均可路由到 agent-v3；`/v1/models` 中该模型展示 `context_window=1000000`、`max_output_tokens=128000`、`supports_vision=true`、`reasoning_efforts=[light, high, extra_high]`。
+- 目录快照：`deepseek-v4.1-flash-1214` 的 `max_tokens` 128000、`prompt_max_tokens` 872000、`context_window` 1000000、`max_turn` 100000、`groups` 含 `solo_agent` / `solo_agent_remote`，并标注 `solo_transport=agent_v3`。
+- 业务错误映射：agent-v3 SSE `error` 事件 4008/4011/4015/4019 保持终止类处理；4026（上下文超限）与 4000104（文档过大）映射为 HTTP 400；`task_completion=false` 且无内容时返回 502 而非空成功。
+
+### 验证
+
+- 新增 `test_agent_v3.py`（23 项：NIST GCM 向量、纯 Python 与原生后端交叉校验、请求体加密/解密、上传三步与缓存、历史/本轮图片矩阵、工具映射、SSE 文本/思考/并行工具/错误/静默失败）与 `test_agent_v3_gateway.py`（11 项：流式/非流式 OpenAI 端点、Responses/Anthropic/agent 入口、工具聚合、401 刷新后 token 重建、图片上传账号一致、错误映射）。
+- 本地完整回归：核心 253、单元 363、用量 64、HTTP 115、SOLO 52、打包 67、面板 57/29 全部通过。
+
 ## [1.12.0] - 2026-12-21
 
 ### 新增

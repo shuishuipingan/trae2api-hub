@@ -446,7 +446,7 @@ CN 的 SOLO/Agent 模型通过纯 HTTP 通道执行：
 
 ### 已接入
 
-    /v1/chat/completions  -> 自动识别 20 个 SOLO 模型
+    /v1/chat/completions  -> 自动识别 21 个 SOLO 模型
     /v1/responses         -> 同一批国内版模型，支持 JSON 回复和流式 SSE
     /v1/agent/chat        -> 显式 Agent 入口
 
@@ -470,6 +470,31 @@ TRAE_SOLO_MAX_TOTAL_IMAGE_BYTES=25165824
     curl -X POST http://127.0.0.1:8791/v1/chat/completions \
       -H "Content-Type: application/json" \
       -d "{\"model\":\"deepseek-v4.1-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"只回答好\"}]}"
+
+### Agent v3（DeepSeek-V4.1-Flash-1214 Max 通道）
+
+`deepseek-v4.1-flash-1214`（显示名 `DeepSeek-V4.1-Flash-1214`）默认走 `POST https://api5-normal.mchost.guru/api/agent/v3/create_agent_task`，不再使用 `llm_utils_chat` 降级路：
+
+- **能力**：1,000,000 上下文 / 128,000 最大输出 / 原生工具调用 / 图片输入；目录快照的 `context_window`、`max_output_tokens`、`supports_vision` 均按此声明。
+- **请求加密**：AES-256-GCM；`key = BASE_KEY` 前 8 字节与随机盐（`x-request-pin`）异或，`x-requested-at` 作为 AAD；请求体为 `base64(nonce || ciphertext || tag)`。纯 Python 实现，无额外依赖。
+- **工具**：OpenAI / Responses / Anthropic 声明的函数工具转换为 Trae `mcp_tool_list`（`server_name: client`，`full_label: client_<name>`）；上游 `run_mcp` 调用自动还原为原始工具名与参数。原生内置工具（如 `web_search`）原样透传。
+- **图片（多模态）**：只能放在 `user` 消息的 `image_url` 内联 data URI（PNG/JPEG/WebP/GIF）。网关按 `(uid, sha256)` 缓存上传结果，并只用执行任务的同一账号走官方三步上传（get_resource_upload_url → PUT 带 Content-CRC32 → commit_resource_upload_result）。
+- **本轮图片 vs 历史图片**：只把末尾连续 `role=user` 消息段内的图片视为本轮新图：保留 `[Image #N]` 标记并上传到 `user_input`。更早轮次、assistant/tool 消息中的图片只保留文字占位 `[历史图片（早前轮次已发过，本轮未重新附上）]`，不再上传、不再放进本轮 `user_input`。纯文字续轮不会重传旧图，工具结果回灌轮次同样不重传。
+- **禁用自动持久记忆**：请求固定 `enable_chat_memory_user_config=false`、`enable_cloud_memory_client_config=false`，避免大上下文时被 `obtain_context(chat_memory)` 挂起后静默 `task_completion=false`。
+
+可调环境变量：
+
+```dotenv
+TRAE_AGENT_V3_DISABLE=0            # 设为 1 时 1214 退回旧 SOLO llm_utils_chat 降级路
+TRAE_AGENT_V3_ORIGIN=https://api5-normal.mchost.guru
+TRAE_AGENT_V3_BASE_KEY=            # 32 字节 hex；默认使用内置 Trae 客户端常量
+TRAE_AGENT_V3_IDE_VERSION=3.4.38
+TRAE_AGENT_V3_IDE_VERSION_CODE=20261124
+TRAE_AGENT_V3_MAX_IMAGE_BYTES=8388608
+TRAE_AGENT_V3_MAX_TOTAL_IMAGE_BYTES=20971520
+```
+
+三个入口均支持该模型：`/v1/chat/completions`（流式增量 / 非流式）、`/v1/responses`、`/v1/messages`（Anthropic Messages），以及 `/v1/agent/chat` 与账号「测试」。旧 SOLO `llm_utils_chat` 通道继续服务其他 CN 模型；`TRAE_SOLO_MAX_IMAGE_BYTES` / `TRAE_SOLO_MAX_TOTAL_IMAGE_BYTES` 仍只作用于旧 SOLO 通道。
 
 ### 跨设备 / 跨账号
 
