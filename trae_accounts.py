@@ -18,6 +18,7 @@
   3. 只用标准库。
 """
 
+import base64
 import contextlib
 import datetime
 import hashlib
@@ -2613,9 +2614,11 @@ class AccountPool(object):
     def import_rows(self, rows, realm=None, overwrite=False):
         rows, error = _coerce_account_rows(rows)
         if error:
-            return {"imported": 0, "updated": 0, "skipped": 0, "errors": [error]}
+            return {"imported": 0, "updated": 0, "skipped": 0,
+                    "errors": [error], "uids": []}
         imported = updated = skipped = 0
         errors = []
+        touched = []
         for index, row in enumerate(rows, start=1):
             try:
                 data = normalise_import_row(row, realm=realm)
@@ -2639,14 +2642,16 @@ class AccountPool(object):
                         setattr(existing, field, value)
                 existing.save(self.dir)
                 updated += 1
+                touched.append(account.uid)
             else:
                 self.add(account)
                 imported += 1
+                touched.append(account.uid)
         if errors:
             for line in errors[:5]:
                 self.log("导入错误 %s" % line, level="WARN")
         return {"imported": imported, "updated": updated,
-                "skipped": skipped, "errors": errors}
+                "skipped": skipped, "errors": errors, "uids": touched}
 
     def export_document(self, realm=None, include_secrets=True, uids=None):
         return build_export_document(self.by_realm(realm), realm=None,
@@ -2949,6 +2954,34 @@ def _import_proxy(row):
         return ""
 
 
+def _uid_from_access_token(token):
+    """Read the account id from an unverified JWT payload, or return "".
+
+    Desktop/WorkBuddy exports may carry only a token, without a top-level uid.
+    Hashing the token then invented an "import-..." uid that the refresh
+    endpoint rejects ("refresh token user does not match request user").
+    The signature is not checked here — the uid only names the account locally
+    and upstream remains the authority on whether the token is valid.
+    """
+    try:
+        parts = str(token or "").split(".")
+        if len(parts) < 2 or not parts[1]:
+            return ""
+        raw = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(raw.encode("ascii")).decode("utf-8"))
+        if not isinstance(payload, dict):
+            return ""
+        uid = payload.get("uid") or payload.get("user_id") or payload.get("userId")
+        if not uid and isinstance(payload.get("data"), dict):
+            uid = payload["data"].get("id") or payload["data"].get("uid")
+        uid = str(uid or "").strip()
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", uid or ""):
+            return uid
+    except Exception:                              # noqa: BLE001
+        return ""
+    return ""
+
+
 def normalise_import_row(row, realm=None):
     """导入行 -> Account 构造用 dict（白名单，运行期状态一律重置）。"""
     if not isinstance(row, dict):
@@ -2971,7 +3004,10 @@ def normalise_import_row(row, realm=None):
     cfg = get_realm_config(detected)
     uid = str(_first_present(row, "uid", "userId", "user_id", default="") or "").strip()
     if not uid:
-        uid = "import-" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:20]
+        # Prefer the real account id embedded in the access token; only fall
+        # back to a token-derived synthetic id when it cannot be read.
+        uid = _uid_from_access_token(token) or (
+            "import-" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:20])
     expired_at = normalize_epoch(_first_present(row, "expired_at", "expiredAt",
                                                "expire_time"))
     if not expired_at:

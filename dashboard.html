@@ -7577,13 +7577,21 @@ function sortAccounts(key, ev){
 }
 
 // 账号行与排序共用同一口径；总额含成员共享限额，可用余额排除不可用池。
+/* BEGIN-QUOTA-CONTRACT — 额度字段归一化（后端返回 limit/total，兼容旧 size）；test_issue_dashboard.js 按锚点回归 */
 function accountQuota(cred){
   if(!cred || typeof cred !== 'object') return null;
   const num = v => (v == null || typeof v === 'boolean' || (typeof v === 'string' && !v.trim()) || !Number.isFinite(Number(v))) ? null : Number(v);
-  const personalRemain = num(cred.remain), personalLimit = num(cred.size);
+  // Backend exposes limit/total; older snapshots only had size. Prefer the
+  // documented keys, then fall back so old data still renders its total (#25).
+  const quotaLimit = v => {
+    if(!v || typeof v !== 'object') return null;
+    const first = v.limit != null ? v.limit : (v.total != null ? v.total : v.size);
+    return num(first);
+  };
+  const personalRemain = num(cred.remain), personalLimit = quotaLimit(cred);
   const personalUsed = num(cred.used) == null ? (personalLimit != null && personalRemain != null ? Math.max(0, personalLimit - personalRemain) : null) : num(cred.used);
   const shared = cred.shared && typeof cred.shared === 'object' ? cred.shared : null;
-  const sharedRemain = shared ? num(shared.remain) : null, sharedLimit = shared ? num(shared.size) : null;
+  const sharedRemain = shared ? num(shared.remain) : null, sharedLimit = shared ? quotaLimit(shared) : null;
   const sharedUsed = shared ? (num(shared.used) == null ? (sharedLimit != null && sharedLimit >= 0 && sharedRemain != null ? Math.max(0, sharedLimit - sharedRemain) : null) : num(shared.used)) : null;
   const hasShared = !!shared && [sharedRemain, sharedLimit, sharedUsed].some(v => v != null);
   if(![personalRemain, personalLimit, personalUsed].some(v => v != null) && !hasShared) return null;
@@ -7597,6 +7605,7 @@ function accountQuota(cred){
   return {remaining, limit, used, unlimited, hasPersonal, hasShared, sharedUnavailable, sharedUnlimited,
     personalRemain: personalRemain || 0, personalLimit, sharedRemain: sharedRemain || 0, sharedLimit};
 }
+/* END-QUOTA-CONTRACT */
 
 function acctSortValue(a, key){
   const usage = USAGE_BY_ACCOUNT[a.uid] || {};
@@ -8674,7 +8683,9 @@ async function refreshInner(){
   window.ACCOUNTS.forEach(a => {
     if(a.credits){
       totRemain += (credRemain(a) || 0);
-      totSize += (a.credits.size || 0);
+      // Total quota comes from limit/total (shared quota included), never size (#25).
+      const q = accountQuota(a.credits);
+      totSize += (q && q.limit != null ? q.limit : 0);
       hasCreds = true;
     }
   });

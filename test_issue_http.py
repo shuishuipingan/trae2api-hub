@@ -177,6 +177,22 @@ def main():
     saved_remote_catalog = P._trae_client.fetch_remote_models
     P._trae_client.fetch_remote_models = _no_network
 
+    # Import warms credits through the upstream; keep that path offline too.
+    saved_fetch_credits = P.account_fetch_credits
+    saved_fetch_plan = P.account_fetch_plan
+    credit_fetches = []
+
+    def _fake_fetch_credits(account):
+        credit_fetches.append(account.uid)
+        account.entitlement = {"ent_usage": {"usage_summary": {
+            "total_amount": 2700.0, "consumed_amount": 410.25}}}
+        account.usage_updated_at = int(time.time())
+        return {"ok": True, "credits": P.account_credit_view(account),
+                "errors": []}
+
+    P.account_fetch_credits = _fake_fetch_credits
+    P.account_fetch_plan = lambda account: {}
+
     # ---- mock desktop 扫描 / 导入（绝不读真实凭证）----
     saved_scan = getattr(A, "scan_desktop_credentials", None)
     saved_import = getattr(A, "import_desktop_credential", None)
@@ -275,6 +291,22 @@ def main():
         after = listing(acc_dir)
         check("真实导入落盘 1 个账号文件", len(after) == len(before) + 1, after)
         check("落盘文件名含 uid", any("http-uid-1" in n for n in after), after)
+        check("导入后自动查额度（creditsRefreshed 含新号）",
+              isinstance(doc, dict) and doc.get("creditsRefreshed") == ["http-uid-1"],
+              doc.get("creditsRefreshed") if isinstance(doc, dict) else doc)
+        imported_acc = pool.get("http-uid-1")
+        imported_credits = imported_acc.public().get("credits") if imported_acc else None
+        check("导入响应里的账号已带总额度 2700",
+              isinstance(imported_credits, dict)
+              and imported_credits.get("limit") == 2700.0
+              and imported_credits.get("remain") == 2289.75, imported_credits)
+        code, doc, _ = http.request("POST", "/accounts/import",
+                                    {"accounts": [row]}, token=token)
+        check("重复导入跳过时不重复查额度",
+              code == 200 and doc.get("creditsRefreshed") == []
+              and credit_fetches == ["http-uid-1"],
+              (code, doc.get("creditsRefreshed") if isinstance(doc, dict) else doc,
+               credit_fetches))
 
         # ---------------------------------------------------------------
         section("[4] /accounts/import/desktop：path / all 的 dict 报告")
@@ -779,6 +811,8 @@ def main():
             A.import_desktop_credential = saved_import
         P.qoder_enabled = saved_qoder
         P._trae_client.fetch_remote_models = saved_remote_catalog
+        P.account_fetch_credits = saved_fetch_credits
+        P.account_fetch_plan = saved_fetch_plan
         P.POOL = saved["POOL"]
         for name in ("ACCOUNTS_DIR", "USAGE_DIR", "USAGE_LOG", "USAGE_SUMMARY",
                      "REALM_STATE_FILE"):

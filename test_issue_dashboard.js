@@ -38,13 +38,14 @@ function loadContracts() {
   const importSrc = extract('/* BEGIN-IMPORT-CONTRACT', '/* END-IMPORT-CONTRACT */');
   const contextSrc = extract('/* BEGIN-CONTEXT-CONTRACT', '/* END-CONTEXT-CONTRACT */');
   const checkinSrc = extract('/* BEGIN-CHECKIN-CONTRACT', '/* END-CHECKIN-CONTRACT */');
+  const quotaSrc = extract('/* BEGIN-QUOTA-CONTRACT', '/* END-QUOTA-CONTRACT */');
   const esc = s => String(s ?? '');
   return new Function(
     'esc',
-    importSrc + '\n' + contextSrc + '\n' + checkinSrc + '\n' +
+    importSrc + '\n' + contextSrc + '\n' + checkinSrc + '\n' + quotaSrc + '\n' +
     'return { normalizeImportPreview, summarizeImportResult, formatApiError, ' +
     'contextKeyOf, contextLabelEquals, resolveContextSelection, contextBudgetNote, ' +
-    'checkinState, checkinBadge, localDayString };'
+    'checkinState, checkinBadge, localDayString, accountQuota };'
   )(esc);
 }
 
@@ -106,6 +107,34 @@ check('签到徽标：旧后端时区、epoch、无效时间与当日未来值',
   assert.strictEqual(done(today + ' 27:00:00'), false);
   assert.strictEqual(done(today + ' 00:10:00', 'false'), false);
   assert.strictEqual(done('2026-12-04 23:59:59'), false);
+});
+
+check('额度口径：后端 limit/total 显示总额度（issue #25）', () => {
+  const q = contracts.accountQuota({remain: 2289.75, limit: 2700, total: 2700, used: 410.25});
+  assert.strictEqual(q.limit, 2700);
+  assert.strictEqual(q.remaining, 2289.75);
+  assert.strictEqual(q.used, 410.25);
+  assert.strictEqual(q.unlimited, false);
+  assert.strictEqual(contracts.accountQuota({remain: 500, total: 1000}).limit, 1000);
+  assert.strictEqual(contracts.accountQuota({remain: 10, size: 100}).limit, 100);
+  assert.strictEqual(contracts.accountQuota({remain: 0, limit: 0, total: 0, used: 0}).limit, 0);
+});
+
+check('额度口径：个人与共享额度合并，兼容共享 size/limit', () => {
+  const q = contracts.accountQuota({
+    remain: 10, limit: 100,
+    shared: {remain: 50, limit: 200}
+  });
+  assert.strictEqual(q.remaining, 60);
+  assert.strictEqual(q.limit, 300);
+  assert.strictEqual(q.used, 240);
+  assert.strictEqual(q.hasPersonal, true);
+  assert.strictEqual(q.hasShared, true);
+  assert.strictEqual(contracts.accountQuota({remain: 5, size: 20, shared: {remain: 7, size: 30}}).limit, 50);
+  const unlimited = contracts.accountQuota({remain: 10, limit: 100, shared: {remain: 0, size: -1}});
+  assert.strictEqual(unlimited.unlimited, true);
+  assert.strictEqual(unlimited.limit, null);
+  assert.strictEqual(contracts.accountQuota(null), null);
 });
 
 check('所有内联脚本语法可编译', () => {

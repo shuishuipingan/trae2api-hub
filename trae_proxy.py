@@ -88,7 +88,7 @@ except Exception:                           # ImportError / 语法错误都回�
 
 TRAE_CLIENT_SOURCE = "trae_client" if _trae_client is not None else "embedded"
 
-VERSION = "1.11.0"
+VERSION = "1.12.0"
 
 SOLO_MODEL_ALIASES = {
     "Seed-Code": "Doubao-Seed-Code",
@@ -1786,6 +1786,31 @@ def account_fetch_plan(account):
             except Exception as exc:
                 return {"error": str(exc)[:200]}
     return {}
+
+
+def refresh_imported_account_credits(uids, pool=None):
+    """Warm the credit snapshot of freshly imported/updated accounts (#25).
+
+    Import used to stop at persisting credentials, so the panel showed 0 / —
+    until someone pressed refresh. Each touched account gets one best-effort
+    refresh here; a slow or failing upstream is logged per account and never
+    fails the import itself. Returns the uids whose snapshot was refreshed.
+    """
+    pool = POOL if pool is None else pool
+    refreshed = []
+    for uid in dict.fromkeys(str(u) for u in (uids or ()) if u):
+        account = pool.get(uid) if pool is not None else None
+        if account is None or not account_refreshable(account):
+            continue
+        try:
+            account_fetch_credits(account)
+            account_fetch_plan(account)
+            account.save()
+            refreshed.append(uid)
+        except Exception as exc:                   # noqa: BLE001
+            log("import credit fetch failed for %s: %s"
+                % (str(uid)[:8], str(exc)[:160]), level="WARN", tag="accounts")
+    return refreshed
 
 
 def account_refreshable(account):
@@ -11816,9 +11841,13 @@ class Handler(BaseHTTPRequestHandler):
             log("account import: %d added, %d updated, %d skipped, %d invalid"
                 % (report.get("imported", 0), report.get("updated", 0),
                    report.get("skipped", 0), len(report.get("errors") or [])))
+            # Newly imported accounts carry no credit snapshot; fetch it now so
+            # the panel does not show 0 / — until a manual refresh (#25).
+            refreshed = refresh_imported_account_credits(report.get("uids") or [])
             return self._json(200, {
                 "count": len(rows),
                 "result": report,
+                "creditsRefreshed": refreshed,
                 "accounts": account_views(),
             })
         return self._error(404, "unknown account endpoint",
