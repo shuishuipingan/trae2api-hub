@@ -1375,6 +1375,7 @@ class Account(object):
             "realm": self.realm,
             # OAuth signs the same device during authorization and later refresh.
             "privateKeyPEM": self.extra.get("privateKeyPEM"),
+            "publicKeyPEM": self.extra.get("publicKeyPEM"),
             "deviceInfo": self.extra.get("deviceInfo"),
             "device_id": self.extra.get("device_id"),
             "machine_id": self.extra.get("machine_id"),

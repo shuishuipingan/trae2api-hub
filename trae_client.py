@@ -1155,6 +1155,19 @@ def _new_device_key_pems():
         return _pem("EC PRIVATE KEY", priv_der), _pem("PUBLIC KEY", spki_der)
 
 
+def _public_pem_from_private(private_pem):
+    """Derive the SPKI public PEM from an EC P-256 private key PEM (issue #39)."""
+    d = ec_private_key_from_pem(private_pem)
+    x, y = p256_public_point(d)
+    point = b"\x04" + int(x).to_bytes(32, "big") + int(y).to_bytes(32, "big")
+    spki_der = (b"\x30\x59\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01"
+                b"\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07"
+                b"\x03\x42\x00" + point)
+    body = base64.b64encode(spki_der).decode("ascii")
+    lines = [body[i:i + 64] for i in range(0, len(body), 64)]
+    return "-----BEGIN PUBLIC KEY-----\n" + "\n".join(lines) + "\n-----END PUBLIC KEY-----\n"
+
+
 def build_cn_bound_proof(path, client_id, refresh_token, private_key_pem,
                          timestamp=None, nonce=None):
     """Issue #37: DeviceProof for CN /trae/api/v3/oauth/ExchangeToken.
@@ -1187,8 +1200,11 @@ def _cn_device_material(account):
     raw_mid = str(account.get("machine_id") or extra.get("machine_id") or "").strip()
     private_pem = (account.get("privateKeyPEM") or account.get("devicePrivateKeyPEM")
                    or extra.get("privateKeyPEM") or extra.get("devicePrivateKeyPEM") or "")
+    _dinfo = extra.get("deviceInfo") if isinstance(extra.get("deviceInfo"), dict) else {}
+    if not _dinfo and isinstance(account.get("deviceInfo"), dict):
+        _dinfo = account.get("deviceInfo")
     public_pem = (account.get("publicKeyPEM") or extra.get("publicKeyPEM")
-                  or extra.get("devicePublicKey") or "")
+                  or extra.get("devicePublicKey") or _dinfo.get("DevicePublicKey") or "")
     is_oauth_owned = (str(account.get("source") or "").lower() == "oauth"
                       or bool(extra.get("deviceBound"))
                       or bool((extra.get("deviceInfo") or {}).get("DevicePublicKey")))
@@ -1210,6 +1226,13 @@ def _cn_device_material(account):
         normalized_dev, normalized_mid = trae_fingerprint.cn_chat_device(uid, raw_dev, raw_mid)
         raw_dev = raw_dev or normalized_dev
         raw_mid = raw_mid or normalized_mid
+    if private_pem and not public_pem:
+        # Never discard a bound private key just because the public half was not
+        # copied onto the protocol object (issue #39): derive it instead.
+        try:
+            public_pem = _public_pem_from_private(private_pem)
+        except Exception:
+            public_pem = ""
     if not (private_pem and public_pem):
         private_pem, public_pem = _new_device_key_pems()
     return {"device_id": raw_dev, "machine_id": raw_mid,

@@ -1,3 +1,22 @@
+## [1.14.1] - 2026-12-22
+
+### 修复 #39：设备绑定成功后 agent-v3 仍持续 4011
+
+- **根因（已真机复现）**：agent-v3 `create_agent_task` 的 `conversation_id` 由 `session_scope + 显式会话/首条 user 文本` 确定性派生。一旦某个 `conversation_id` 在上游被卡住（请求中途断开、任务未正常收尾、或 keyless 调用时 scope 为空导致同一句测试消息永久映射到同一个 id），该会话之后发往任何账号的 `create_agent_task` 都会返回 `event:error code=4011`，与设备绑定、账号余额、设备号形状均无关。
+  - 实测：同一账号、同一请求体，`conversation_id=695be9c9-…`（空 scope 派生）持续 4011；换一个新 scope 派生出的 `conversation_id` 立即返回 `OK`。
+- **修复：4011 前自动换会话 id 重试一次**：
+  - `trae_proxy.py` 新增 `_AGENT_V3_CONV_SALTS` 会话盐表与 `_agent_v3_effective_scope()` / `_rotate_agent_v3_conversation()`；`_build_agent_v3_body()` 用加盐后的 scope 派生 `conversation_id`。
+  - 流式路径在收到首帧前的 `ProviderRateLimit`（agent-v3 `event:error 4011`）时：轮换该会话的盐 → 用新的 `conversation_id` 对同一账号重试一次；只有重试仍失败才冷却账号并返回 429。缓冲路径 `_trae_agent_v3_chat` 同样重试一次。HTTP 层 4011 至少轮换会话盐，下一次请求直接使用新 id。
+  - 实测：空 scope 的“中毒”会话首轮 4011 → 自动轮换 → 同一请求返回 `OK`（日志 `agent-v3 4011 before output; rotating conversation_id and retrying`）。
+- **修复 `publicKeyPEM` 丢失（issue 指出的第二处问题）**：
+  - `trae_accounts.Account.to_desktop_dict()` 现在透传 `publicKeyPEM`；`trae_client._cn_device_material()` 额外读取 `deviceInfo.DevicePublicKey`，并在只有私钥时用 `_public_pem_from_private()` 从私钥推导公钥，不再误判缺公钥而重新生成密钥对导致 `20403 Token device not match`。
+- **说明**：旧版 OAuth 账号（16 位 device_id + 32-hex machine_id）无需重新登录；`cn_chat_device()` 仍按 #37 规则把聊天头归一化为 15 位数字 + 64 位 hex（实测绑定后 agent-v3 接受该组合）。
+
+### 验证
+
+- `test_issue_fixes.py` 新增 `Issue39StickyConversationTests`（6 项）：`publicKeyPEM` 透传、私钥推导公钥、`deviceInfo.DevicePublicKey` 回退、4011 轮换会话重试成功、连续两次 4011 继续上抛、加盐后 scope 变化。
+- 本地全量回归：核心 253、单元 399、用量 64、HTTP 115、SOLO 52、打包 67（跳过 5）、面板 57/29 全部通过。
+
 ## [1.14.0] - 2026-12-22
 
 ### 修复与新增

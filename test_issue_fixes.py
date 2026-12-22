@@ -515,5 +515,90 @@ class ContextReserveTests(unittest.TestCase):
         self.assertLess(est, 26000)
 
 
+class Issue39StickyConversationTests(unittest.TestCase):
+    """agent-v3 answers 4011 forever for a conversation_id that got stuck upstream;
+    the gateway must rotate the id once before cooling the account."""
+
+    def test_to_desktop_dict_keeps_public_key(self):
+        priv, pub = C._new_device_key_pems()
+        acc = A.Account({"uid": "1000000000000001", "realm": "cn", "token": "t",
+                         "refresh_token": "r",
+                         "extra": {"privateKeyPEM": priv, "publicKeyPEM": pub,
+                                   "device_id": "123456789012345", "machine_id": "a" * 64}})
+        data = acc.to_desktop_dict()
+        self.assertEqual(data.get("publicKeyPEM"), pub)
+        self.assertEqual(data.get("privateKeyPEM"), priv)
+
+    def test_cn_device_material_derives_public_key_from_private(self):
+        priv, pub = C._new_device_key_pems()
+        acc = {"uid": "1000000000000001", "realm": "cn", "source": "oauth", "token": "t",
+               "extra": {"privateKeyPEM": priv, "device_id": "123456789012345",
+                         "machine_id": "a" * 64}}
+        mat = C._cn_device_material(acc)
+        self.assertEqual(mat["publicKeyPEM"].strip(), pub.strip())
+        self.assertEqual(mat["privateKeyPEM"].strip(), priv.strip())
+
+    def test_cn_device_material_reads_deviceinfo_public_key(self):
+        priv, pub = C._new_device_key_pems()
+        acc = {"uid": "1000000000000001", "realm": "cn", "source": "oauth", "token": "t",
+               "extra": {"privateKeyPEM": priv,
+                         "deviceInfo": {"DevicePublicKey": pub, "DeviceID": "123456789012345"},
+                         "device_id": "123456789012345", "machine_id": "a" * 64}}
+        mat = C._cn_device_material(acc)
+        self.assertEqual(mat["publicKeyPEM"].strip(), pub.strip())
+
+    def test_agent_v3_4011_rotates_conversation_and_retries(self):
+        calls = []
+
+        def fake_once(account, payload, model_key, timeout=180,
+                      session_scope="", explicit_session=None):
+            calls.append(session_scope)
+            if len(calls) == 1:
+                raise P.ProviderRateLimit()
+            return {"content": "OK", "finish_reason": "stop", "usage": {},
+                    "tool_calls": []}
+
+        payload = {"messages": [{"role": "user", "content": "rotate-me-once"}]}
+        with mock.patch.object(P, "_trae_agent_v3_chat_once", side_effect=fake_once), \
+                mock.patch.object(P, "log"):
+            res = P._trae_agent_v3_chat({"uid": "1000000000000001", "realm": "cn", "token": "t"},
+                                        payload, "deepseek-v4.1-flash-1214",
+                                        session_scope="scope-x")
+        self.assertEqual(res["content"], "OK")
+        self.assertEqual(calls, ["scope-x", "scope-x"])
+        key = P._agent_v3_conv_key("scope-x", None, payload)
+        self.assertTrue(P._AGENT_V3_CONV_SALTS.get(key))
+
+    def test_agent_v3_4011_twice_propagates(self):
+        payload = {"messages": [{"role": "user", "content": "rotate-me-twice"}]}
+        with mock.patch.object(P, "_trae_agent_v3_chat_once",
+                               side_effect=P.ProviderRateLimit()), \
+                mock.patch.object(P, "log"):
+            with self.assertRaises(P.ProviderRateLimit):
+                P._trae_agent_v3_chat({"uid": "1000000000000001", "realm": "cn", "token": "t"},
+                                      payload, "deepseek-v4.1-flash-1214",
+                                      session_scope="scope-y")
+
+    def test_build_body_uses_rotated_scope(self):
+        captured = {}
+
+        def fake_build(account, payload, model_key, **kw):
+            captured.update(kw)
+            return {"conversation_id": kw.get("session_scope")}
+
+        payload = {"messages": [{"role": "user", "content": "scope-rotation-body"}]}
+        with mock.patch.object(P.trae_agent_v3, "build_task_body", side_effect=fake_build), \
+                mock.patch.object(P, "_account_view", return_value={}), \
+                mock.patch.object(P, "_agent_v3_effort", return_value=None):
+            P._build_agent_v3_body("acc", payload, "deepseek-v4.1-flash-1214",
+                                   session_scope="s1")
+            self.assertEqual(captured["session_scope"], "s1")
+            P._rotate_agent_v3_conversation("s1", None, payload)
+            P._build_agent_v3_body("acc", payload, "deepseek-v4.1-flash-1214",
+                                   session_scope="s1")
+            self.assertTrue(captured["session_scope"].startswith("s1|conv="))
+            self.assertNotEqual(captured["session_scope"], "s1")
+
+
 if __name__ == "__main__":
     unittest.main()

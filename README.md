@@ -503,6 +503,7 @@ TRAE_AGENT_V3_MAX_TOTAL_IMAGE_BYTES=20971520
 - **4008 换号与余额隔离（#38）**：未输出任何字节前遇 `4008` 自动解绑会话粘性、标记账号 `exhausted` 并同请求换号；冷却到期但未拿到新鲜正余额快照前不会重新选中。
 - **积分明细与实时刷新（#28）**：账号页提供「明细」弹窗与 `GET /accounts/credits/grants`、`GET /accounts/credits/usage` 接口（日消耗趋势落盘 `usage/credit-history.jsonl`）；面板每 5s 拉取最新账号与余额，超过 15s 自动触发一次后台刷新，推理写账后也会防抖刷新该账号官方余额。
 - **本地上下文预算估算**：`estimate_context_tokens()` 对内联 base64 图片按固定 1200 tokens 估算，非 CJK 字符按 0.25 token/char 估算；agent-v3 / v5 原生通道在 prompt 未超窗时自动夹紧客户端输出预留，避免误报 400。
+- **agent-v3 会话卡死自愈（v1.14.1，#39）**：`conversation_id` 一旦在上游被卡住，后续同 id 请求会持续返回 4011（与账号、设备绑定无关）。网关现在在首帧前遇到 4011 会自动轮换该会话的盐、换用新的 `conversation_id` 对同一账号重试一次；同时修复 `to_desktop_dict()` 丢失 `publicKeyPEM` 导致的误换设备密钥问题。
 
 相关环境变量：
 

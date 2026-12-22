@@ -94,7 +94,7 @@ except Exception:                           # ImportError / 语法错误都回�
 
 TRAE_CLIENT_SOURCE = "trae_client" if _trae_client is not None else "embedded"
 
-VERSION = "1.14.0"
+VERSION = "1.14.1"
 
 SOLO_MODEL_ALIASES = {
     "Seed-Code": "Doubao-Seed-Code",
@@ -270,13 +270,48 @@ def _agent_v3_effort(payload, model_key):
     return "high"
 
 
+_AGENT_V3_CONV_LOCK = threading.Lock()
+_AGENT_V3_CONV_SALTS = {}
+
+
+def _agent_v3_conv_key(session_scope, explicit_session, payload):
+    """Stable identity of one agent-v3 conversation (scope + session/first message)."""
+    try:
+        messages = payload.get("messages") if isinstance(payload, dict) else None
+        return trae_agent_v3._first_user_basis(messages, explicit_session,
+                                               str(session_scope or ""))
+    except Exception:                                  # noqa: BLE001
+        return "%s|%s" % (session_scope, explicit_session or "")
+
+
+def _agent_v3_effective_scope(session_scope, explicit_session, payload):
+    """Issue #39: conversation ids can get stuck upstream (every later task in the
+    same conversation_id answers 4011). A rotated salt moves the conversation to a
+    fresh id while keeping it stable for subsequent turns."""
+    key = _agent_v3_conv_key(session_scope, explicit_session, payload)
+    with _AGENT_V3_CONV_LOCK:
+        salt = _AGENT_V3_CONV_SALTS.get(key, "")
+    base = str(session_scope or "")
+    return base + (("|conv=%s" % salt) if salt else "")
+
+
+def _rotate_agent_v3_conversation(session_scope, explicit_session, payload):
+    key = _agent_v3_conv_key(session_scope, explicit_session, payload)
+    with _AGENT_V3_CONV_LOCK:
+        if len(_AGENT_V3_CONV_SALTS) > 4096:
+            _AGENT_V3_CONV_SALTS.clear()
+        _AGENT_V3_CONV_SALTS[key] = uuid.uuid4().hex[:16]
+    return True
+
+
 def _build_agent_v3_body(account, payload, model_key, session_scope="",
                          explicit_session=None):
     """Build the create_agent_task body, uploading current-turn images as account."""
+    scope = _agent_v3_effective_scope(session_scope, explicit_session, payload)
     return trae_agent_v3.build_task_body(
         _account_view(account), payload, model_key,
         effort=_agent_v3_effort(payload, model_key),
-        session_scope=session_scope, explicit_session=explicit_session)
+        session_scope=scope, explicit_session=explicit_session)
 
 
 def _agent_v3_delta_stream(resp, allowed_names=None):
@@ -296,6 +331,25 @@ def _agent_v3_delta_stream(resp, allowed_names=None):
 
 def _trae_agent_v3_chat(account, payload, model_key, timeout=180,
                         session_scope="", explicit_session=None):
+    """Buffered agent-v3 turn; a pre-output 4011 rotates the conversation id once."""
+    trae_accounts.ensure_personal_account(account)
+    for attempt in range(2):
+        try:
+            return _trae_agent_v3_chat_once(account, payload, model_key,
+                                            timeout=timeout,
+                                            session_scope=session_scope,
+                                            explicit_session=explicit_session)
+        except ProviderRateLimit:
+            if attempt == 0 and _rotate_agent_v3_conversation(
+                    session_scope, explicit_session, payload):
+                log("agent-v3 4011 before output; rotating conversation_id and retrying",
+                    level="WARN", tag="chat")
+                continue
+            raise
+
+
+def _trae_agent_v3_chat_once(account, payload, model_key, timeout=180,
+                             session_scope="", explicit_session=None):
     """Buffered agent-v3 turn for non-stream callers and /v1/agent/chat."""
     trae_accounts.ensure_personal_account(account)
     body_obj = _build_agent_v3_body(account, payload, model_key,
@@ -12104,6 +12158,9 @@ class Handler(BaseHTTPRequestHandler):
                     _unbind_pool_session(session_key)
                     raise _SoloQuotaRetry(terminal)
                 if terminal is not None:
+                    if isinstance(terminal, ProviderRateLimit) and use_agent_v3:
+                        # Next request uses a fresh conversation_id (issue #39).
+                        _rotate_agent_v3_conversation(usage_scope, raw_session_key, payload)
                     _note_provider_terminal(account, terminal, model)
                     record_error(model, terminal.status, terminal.detail,
                                  elapsed_ms=int((time.monotonic()-started)*1000))
@@ -12151,6 +12208,7 @@ class Handler(BaseHTTPRequestHandler):
                              request_id=request_id, **extra)
 
             frames = iter_inner_sse(upstream, holder=holder)
+            _conv_retried = False
             try:
                 # No SSE headers before the first upstream chunk: a first-frame
                 # failure must keep its HTTP status and business code.
@@ -12170,7 +12228,53 @@ class Handler(BaseHTTPRequestHandler):
                 raise _SoloQuotaRetry(exc)
             except TerminalProviderError as exc:
                 upstream.close()
-                return _http_error(exc)
+                # Issue #39: a conversation_id stuck upstream answers 4011 for
+                # every task sent to it (regardless of account or device binding).
+                # Before any client byte was written, rotate to a fresh id and
+                # retry the same account once.
+                if (use_agent_v3 and isinstance(exc, ProviderRateLimit)
+                        and not _conv_retried):
+                    _conv_retried = True
+                    _rotate_agent_v3_conversation(usage_scope, raw_session_key, payload)
+                    log("agent-v3 4011 before output; rotating conversation_id and retrying",
+                        level="WARN", tag="chat")
+                    try:
+                        body_obj = _build_agent_v3_body(
+                            account, payload, model_key, session_scope=usage_scope,
+                            explicit_session=raw_session_key)
+                        body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+                        upstream = trae_agent_v3.open_task(_account_view(account), body,
+                                                           timeout=180)
+                        holder = {"requested_model": model, "solo_model": model_key,
+                                  "account": account,
+                                  "agent_v3_effort": (body_obj or {}).get(
+                                      "reasoning_effort_level")}
+                        frames = iter_inner_sse(upstream, holder=holder)
+                        first = next(frames)
+                    except StopIteration:
+                        upstream.close()
+                        record_error(model, 502, "solo returned no stream frames",
+                                     elapsed_ms=int((time.monotonic()-started)*1000))
+                        return self._error(502, "Trae SOLO upstream returned no content",
+                                           "upstream_error")
+                    except TerminalProviderError as exc2:
+                        upstream.close()
+                        return _http_error(exc2)
+                    except UpstreamStatus as exc2:
+                        upstream.close()
+                        status = _to_int_status(exc2.status)
+                        record_error(model, status, exc2.detail,
+                                     elapsed_ms=int((time.monotonic()-started)*1000))
+                        msg, etype = friendly_upstream_error(status, exc2.detail)
+                        return self._error(status, msg, etype)
+                    except Exception as exc2:
+                        upstream.close()
+                        record_error(model, 502, str(exc2)[:200],
+                                     elapsed_ms=int((time.monotonic()-started)*1000))
+                        return self._error(502, "Trae SOLO upstream failed: %s" % exc2,
+                                           "upstream_error")
+                else:
+                    return _http_error(exc)
             except UpstreamStatus as exc:
                 upstream.close()
                 status = _to_int_status(exc.status)
