@@ -82,6 +82,13 @@ COOLDOWN_CAP = 900
 BREAKER_AUTH = 300          # 1001 / 401 / 403：凭证类硬错误
 BREAKER_RISK = 1800         # 4019：风控命中，同区出口需要长冷却
 COOLDOWN_RATE = 120         # 429：速率
+# issue #38: skip accounts whose credit snapshot is known to be at/below this
+# floor. 0 (default) still excludes known-zero/exhausted accounts; raise via
+# env (e.g. 100) to keep a one-day check-in reserve.
+try:
+    LOW_CREDIT_FLOOR = float(os.environ.get("TRAE_LOW_CREDIT_FLOOR") or 0)
+except (TypeError, ValueError):
+    LOW_CREDIT_FLOOR = 0.0
 REFRESH_SKEW = 120          # 兼容旧参数：显式传 skew 时仍按秒级窗口
 # 自动刷新窗口：只剩 24 小时才刷新（token 有效期约 30 天；旧实现见冷却就刷，
 # 导致 INTL 号在风控冷却期间被 model discovery 每 1-2 秒刷一次）。
@@ -677,6 +684,214 @@ def effective_remain(value):
     return 0
 
 
+def _credit_number(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return number
+
+
+def _credit_kind(name, group):
+    text = ("%s %s" % (name or "", group or "")).lower()
+    if "sota" in text:
+        return "sota"
+    if any(word in text for word in ("共享", "shared", "团队", "team")):
+        return "shared"
+    if any(word in text for word in ("签到", "checkin", "赠送", "福利", "奖励", "活动", "礼包", "bonus", "gift")):
+        return "pack"
+    if any(word in text for word in ("免费", "套餐", "pro", "plan", "订阅", "free", "会员")):
+        return "plan"
+    return "pack"
+
+
+def credit_packs(entitlement, now=None):
+    """Normalize entitlement packs into display/detail rows (pure, no network).
+
+    Handles both CN credits (quota.credits_limit / usage.credits_amount) and
+    INTL USD metering (quota.basic_usage_limit / usage.basic_usage_amount).
+    Non-credit capability packs (free plan with only boolean switches) are
+    ignored for amounts but kept as plan metadata by callers if needed.
+    """
+    now = time.time() if now is None else now
+    ent = entitlement if isinstance(entitlement, dict) else {}
+    eu = ent.get("ent_usage") if isinstance(ent.get("ent_usage"), dict) else {}
+    packs = eu.get("user_entitlement_pack_list")
+    if not isinstance(packs, list):
+        return []
+    dollar = bool(eu.get("is_dollar_usage_billing"))
+    out = []
+    for index, pack in enumerate(packs):
+        if not isinstance(pack, dict):
+            continue
+        base = pack.get("entitlement_base_info")
+        base = base if isinstance(base, dict) else {}
+        quota = base.get("quota")
+        quota = quota if isinstance(quota, dict) else {}
+        usage = pack.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
+        if dollar:
+            limit = _credit_number(quota.get("basic_usage_limit"))
+            bonus = _credit_number(quota.get("bonus_usage_limit")) or 0.0
+            used = (_credit_number(usage.get("basic_usage_amount")) or 0.0) + \
+                (_credit_number(usage.get("bonus_usage_amount")) or 0.0)
+            unit = "usd"
+            if limit is None:
+                continue
+            limit += bonus
+        else:
+            limit = _credit_number(quota.get("credits_limit"))
+            if limit is None:
+                continue
+            used = _credit_number(usage.get("credits_amount")) or 0.0
+            unit = "credit"
+        if limit < 0:
+            continue
+        used = max(0.0, used)
+        remain = max(0.0, limit - used)
+        expires_at = 0
+        for key in (pack.get("expire_time"), base.get("end_time"),
+                    pack.get("yearly_expire_time")):
+            try:
+                value = int(float(key or 0))
+            except (TypeError, ValueError):
+                value = 0
+            if value > 0:
+                expires_at = value
+                break
+        try:
+            starts_at = int(float(base.get("start_time") or 0))
+        except (TypeError, ValueError):
+            starts_at = 0
+        if expires_at and expires_at < now:
+            status = "expired"
+        elif remain <= 0:
+            status = "exhausted"
+        elif starts_at and starts_at > now:
+            status = "pending"
+        else:
+            status = "active"
+        active = status in ("active", "pending")
+        name = str(pack.get("display_desc") or pack.get("group_name") or "积分包")
+        group = str(pack.get("group_name") or "")
+        source = str(pack.get("source_id") or group or "")
+        try:
+            group_type = int(pack.get("group_type") or 0)
+        except (TypeError, ValueError):
+            group_type = 0
+        out.append({
+            "id": str(base.get("entitlement_id") or ("%s-%d" % (source or "pack", index))),
+            "name": name,
+            "group": group,
+            "group_type": group_type,
+            "kind": _credit_kind(name, group),
+            "unit": unit,
+            "total": round(limit, 6),
+            "size": round(limit, 6),
+            "used": round(used, 6),
+            "remain": round(remain, 6),
+            "starts_at": starts_at,
+            "expires_at": expires_at,
+            "status": status,
+            "active": active,
+            "source": source,
+            "index": index,
+        })
+    return out
+
+
+def credit_snapshot(entitlement, now=None):
+    """Aggregate authoritative remaining/limit/used plus per-pack detail."""
+    now = time.time() if now is None else now
+    ent = entitlement if isinstance(entitlement, dict) else {}
+    eu = ent.get("ent_usage") if isinstance(ent.get("ent_usage"), dict) else {}
+    packs = credit_packs(ent, now=now)
+    dollar = bool(eu.get("is_dollar_usage_billing"))
+    unit = "usd" if dollar else "credit"
+    summary = eu.get("usage_summary") if isinstance(eu.get("usage_summary"), dict) else {}
+    limit = _credit_number(summary.get("total_amount"))
+    consumed = _credit_number(summary.get("consumed_amount"))
+    have_summary = limit is not None and consumed is not None
+    remain = None
+    if have_summary:
+        remain = max(0.0, limit - consumed)
+    else:
+        balance = eu.get("balance_summary")
+        if isinstance(balance, list):
+            for row in balance:
+                if isinstance(row, dict):
+                    value = _credit_number(row.get("total_balance"))
+                    if value is not None:
+                        remain = max(0.0, value)
+                        break
+        if remain is None:
+            cats = eu.get("credit_category_summaries")
+            if isinstance(cats, list):
+                for row in cats:
+                    if isinstance(row, dict):
+                        value = _credit_number(row.get("remaining_credits"))
+                        if value is not None:
+                            remain = max(0.0, value)
+                            break
+    active_packs = [p for p in packs if p.get("active")]
+    if remain is None:
+        if packs:
+            remain = sum(p["remain"] for p in active_packs)
+            limit = sum(p["total"] for p in active_packs)
+            consumed = max(0.0, limit - remain)
+            have_summary = True
+        elif eu:
+            # Known empty snapshot (e.g. zero-balance account) is not unknown.
+            remain = 0.0
+            limit = 0.0
+            consumed = 0.0
+            have_summary = True
+    if limit is None:
+        limit = sum(p["total"] for p in active_packs) if packs else 0.0
+    if consumed is None:
+        consumed = sum(p["used"] for p in active_packs) if packs else 0.0
+    if not dollar:
+        # Plan packs without a credits_limit are capability metadata only.
+        pass
+    composition = []
+    for pack in active_packs:
+        composition.append({
+            "kind": pack["kind"],
+            "name": pack["name"],
+            "group": pack["group"],
+            "unit": pack["unit"],
+            "size": pack["total"],
+            "total": pack["total"],
+            "used": pack["used"],
+            "remain": pack["remain"],
+            "expires_at": pack["expires_at"],
+            "starts_at": pack["starts_at"],
+            "status": pack["status"],
+            "source": pack["source"],
+        })
+    if not composition and have_summary:
+        composition = [{
+            "kind": "plan", "name": "账户总额度", "group": "",
+            "unit": unit, "size": limit, "total": limit,
+            "used": consumed, "remain": remain, "expires_at": 0,
+            "starts_at": 0, "status": "active" if remain > 0 else "exhausted",
+            "source": "usage_summary",
+        }]
+    return {
+        "unit": unit,
+        "remain": round(float(remain or 0.0), 2),
+        "limit": round(float(limit or 0.0), 2),
+        "used": round(float(consumed or 0.0), 2),
+        "has_balance": bool(have_summary or packs),
+        "packs": packs,
+        "composition": composition,
+    }
+
+
 # ---------------------------------------------------------------------------
 # trae_client 桥（延迟导入：trae_client 未就绪不影响本模块可用）
 # ---------------------------------------------------------------------------
@@ -750,11 +965,18 @@ def normalize_refresh_result(raw):
     refresh_expired_at = normalize_epoch(pick("refreshExpiredAt", "refresh_expired_at",
                                               "RefreshExpireAt"))
     uid = str(pick("uid", "userId", "user_id", "UserID") or "").strip()
-    return {"token": token,
-            "refresh_token": refresh,
-            "expired_at": expired_at,
-            "refresh_expired_at": refresh_expired_at,
-            "uid": uid}
+    out = {"token": token,
+           "refresh_token": refresh,
+           "expired_at": expired_at,
+           "refresh_expired_at": refresh_expired_at,
+           "uid": uid}
+    # Issue #37: carry device-binding state from trae_client.refresh_account.
+    for key in ("device_id", "machine_id", "privateKeyPEM", "publicKeyPEM",
+                "deviceInfo", "deviceProofUsed", "deviceBound", "deviceProofClient",
+                "deviceBindError", "refreshHost", "userJwt", "refreshedAt"):
+        if raw.get(key) is not None:
+            out[key] = raw.get(key)
+    return out
 
 
 def _fallback_refresh(account, timeout=30):
@@ -1084,6 +1306,10 @@ class Account(object):
                             if isinstance(data.get("entitlement"), dict) else None)
         self.usage_updated_at = normalize_epoch(data.get("usage_updated_at"))
         self.extra = data.get("extra") if isinstance(data.get("extra"), dict) else {}
+        # Runtime marker: set on provider 4008, cleared only by a fresh balance
+        # snapshot.  Not persisted: a restarted process still checks the saved
+        # credit snapshot in ready().
+        self.quota_refused_at = 0.0
         # 账号级出口（落盘，空 = 走区域兜底 / 直连）
         try:
             self.proxy_own = normalize_proxy(data.get("proxy") or data.get("egress"))
@@ -1442,6 +1668,11 @@ class Account(object):
             return "cooldown"
         if self.token_expired(now=now) and not self.refresh_token:
             return "expired"
+        if self.quota_refused_at and float(self.quota_refused_at) >= float(self.usage_updated_at or 0):
+            return "exhausted"
+        remain = self.credit_remaining()
+        if remain is not None and remain <= float(LOW_CREDIT_FLOOR or 0):
+            return "exhausted"
         return "ready"
 
     def ready(self, model=None, now=None):
@@ -1461,11 +1692,28 @@ class Account(object):
             return False
         if self.breaker_until > now or self.cooldown_until > now:
             return False
+        # issue #38: a 4008 refusal blocks the account until a fresh balance
+        # snapshot arrives, even after the 1800s cooldown expires.
+        if self.quota_refused_at and float(self.quota_refused_at) >= float(self.usage_updated_at or 0):
+            return False
+        remain = self.credit_remaining()
+        if remain is not None and remain <= float(LOW_CREDIT_FLOOR or 0):
+            return False
         if self.token_expired(now=now) and not self.refresh_token:
             return False
         if self.refresh_expired(now=now):
             return False
         return True
+
+    def clear_quota_refusal(self):
+        self.quota_refused_at = 0.0
+
+    def credit_remaining(self):
+        """Remaining credits from the saved entitlement snapshot, or None if unknown."""
+        snap = credit_snapshot(self.entitlement, now=_now())
+        if not snap.get("has_balance"):
+            return None
+        return float(snap.get("remain") or 0.0)
 
     # -- 失败治理 --------------------------------------------------------
     def note_success(self, model=None):
@@ -1504,6 +1752,13 @@ class Account(object):
         elif code in (4019, 4015):
             window = float(cooldown if cooldown is not None else (
                 BREAKER_RISK if code == 4019 else COOLDOWN_RATE * 3))
+            self.cooldown_until = max(self.cooldown_until, now + window)
+            seconds = window
+        elif code == 4008:
+            # Quota exhausted: remember the refusal separately from cooldown so
+            # an expired 1800s window cannot bring a still-empty account back.
+            self.quota_refused_at = now
+            window = float(cooldown if cooldown is not None else 1800)
             self.cooldown_until = max(self.cooldown_until, now + window)
             seconds = window
         elif code == 429:
@@ -1574,6 +1829,16 @@ class Account(object):
             self.expired_at = int(result["expired_at"])
         if result.get("refresh_expired_at"):
             self.refresh_expired_at = int(result["refresh_expired_at"])
+        # Persist device-bound identity/key upgrades so the next renewal and all
+        # chat headers reuse exactly the same device.
+        _extra_keys = ("device_id", "machine_id", "privateKeyPEM", "publicKeyPEM",
+                       "deviceInfo", "deviceProofUsed", "deviceBound",
+                       "deviceProofClient", "deviceBindError")
+        if any(key in result for key in _extra_keys):
+            self.extra = dict(self.extra or {})
+            for key in _extra_keys:
+                if key in result and result.get(key) is not None:
+                    self.extra[key] = result[key]
         self.fails = 0
         self.last_error = ""
         self.last_error_at = 0
@@ -1697,6 +1962,8 @@ class Account(object):
         if isinstance(entitlement, dict):
             self.entitlement = dict(entitlement)
             self.usage_updated_at = int(_now())
+            # Fresh balance snapshot lifts a 4008 quarantine automatically.
+            self.clear_quota_refusal()
         if persist:
             self.save()
         return self.public()
@@ -1713,23 +1980,9 @@ class Account(object):
     def _credit_view(account):
         ent = getattr(account, "entitlement", None) or {}
         usage = ent.get("ent_usage") if isinstance(ent.get("ent_usage"), dict) else {}
-        packs = usage.get("user_entitlement_pack_list") or []
-        pack = next((x for x in packs if isinstance(x, dict)), {}) if isinstance(packs, list) else {}
-        quota = pack.get("quota") if isinstance(pack.get("quota"), dict) else {}
-        used = pack.get("usage") if isinstance(pack.get("usage"), dict) else {}
-        summary = usage.get("usage_summary") if isinstance(usage.get("usage_summary"), dict) else {}
-        try:
-            if summary.get("total_amount") is not None:
-                limit = float(summary.get("total_amount") or 0)
-                consumed = float(summary.get("consumed_amount") or 0)
-            else:
-                limit = int(quota.get("advanced_model_request_limit") or 0)
-                consumed = int(used.get("advanced_model_request_usage") or 0)
-        except (TypeError, ValueError):
-            limit, consumed = 0, 0
-        remain = max(0, limit - consumed)
-        if isinstance(remain, float):
-            remain = round(remain, 2)
+        raw_packs = usage.get("user_entitlement_pack_list") or []
+        pack = next((x for x in raw_packs if isinstance(x, dict)), {}) if isinstance(raw_packs, list) else {}
+        snap = credit_snapshot(ent)
         checkin = _checkin_cache(account)
         try:
             credits = int(checkin.get("credits") or 0)
@@ -1740,11 +1993,15 @@ class Account(object):
             "checkin_at": checkin.get("at") or checkin.get("checkin_at") or "",
             "checked_in": checkin.get("checked_in") is True,
             "plan": str(pack.get("display_desc") or ""),
-            "remain": remain,
-            "limit": limit,
-            "used": consumed,
-            "total": limit,
+            "remain": snap["remain"],
+            "limit": snap["limit"],
+            "used": snap["used"],
+            "total": snap["limit"],
+            "unit": snap["unit"],
+            "composition": snap["composition"],
+            "grants": snap["packs"],
             "updated_at": getattr(account, "usage_updated_at", 0) or 0,
+            "source": "entitlement+checkin",
         }
 
     @staticmethod
@@ -1832,6 +2089,11 @@ class Account(object):
             "intlQuotaState": self._intl_quota_state(
                 (self.extra or {}).get("intl_quota")),
             "usageUpdatedAt": self.usage_updated_at or None,
+            "creditsUpdatedAt": self.usage_updated_at or None,
+            "creditsUpdatedIso": (iso_utc(self.usage_updated_at)
+                                  if self.usage_updated_at else ""),
+            "creditsRefreshState": "idle",
+            "quotaRefused": bool(self.quota_refused_at),
             "file": os.path.basename(self.path or ""),
         }
 

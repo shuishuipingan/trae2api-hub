@@ -15,6 +15,7 @@ Trae 请求头会携带 X-Machine-Id / X-Device-Id / X-Device-Type 等设备字�
 import functools
 import hashlib
 import os
+import re
 import time
 
 
@@ -279,6 +280,29 @@ def trae_device_id(uid: str) -> str:
         return raw
     digest = int(hashlib.sha256(("trae-device:%s" % (raw or "anonymous")).encode("utf-8")).hexdigest()[:16], 16)
     return str(10 ** 18 + digest % (9 * 10 ** 18))
+
+
+def cn_chat_device(uid: str, device_id: str = "", machine_id: str = "") -> tuple:
+    """Issue #37: Trae CN chat device shape — 15 digits + 64 hex.
+
+    Stable per account; an old 16/19-digit or UUID device is hashed into a
+    15-digit id, and a non-64-hex machine id into sha256 hex (same derivation
+    as the current official-client compatible plugins).  Returns (device, machine).
+    """
+    raw_dev = str(device_id or "").strip()
+    uid_s = str(uid or "").strip()
+    if not re.fullmatch(r"\d{15}", raw_dev):
+        digest = hashlib.sha256(
+            ("trae-cn-device\0%s\0%s" % (raw_dev, uid_s)).encode("utf-8")).hexdigest()
+        number = int(digest[:30], 16)
+        raw_dev = str(100000000000000 + number % 900000000000000)
+    raw_mid = str(machine_id or "").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", raw_mid):
+        raw_mid = hashlib.sha256(
+            ("trae-cn-machine\0%s\0%s" % (raw_mid, uid_s)).encode("utf-8")).hexdigest()
+    else:
+        raw_mid = raw_mid.lower()
+    return raw_dev, raw_mid
 
 
 @functools.lru_cache(maxsize=1)

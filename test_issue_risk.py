@@ -327,16 +327,25 @@ class ProviderRiskTests(unittest.TestCase):
                     self.transport.assert_called_once()
                     self.assert_first_only(4015)
 
-    def test_quota_4008_is_terminal_and_cools_the_account(self):
-        self.transport.side_effect = [http_error(429, {"code": 4008,
-                                                      "message": "exceeded the quota"})]
+    def test_quota_4008_cools_and_rotates_until_pool_is_exhausted(self):
+        # Issue #38: 4008 rotates to the next account in the same request; if
+        # every account refuses, ProviderQuota is raised and both are quarantined.
+        self.transport.side_effect = [
+            http_error(429, {"code": 4008, "message": "exceeded the quota"}),
+            http_error(429, {"code": 4008, "message": "exceeded the quota"}),
+        ]
         with self.assertRaises(P.UpstreamStatus) as raw:
             self.open()
         self.assertEqual(raw.exception.status, 429)
         self.assertIsInstance(raw.exception, P.ProviderQuota)
-        self.transport.assert_called_once()
+        self.assertEqual(self.transport.call_count, 2)
+        self.assertEqual(self.pool.picked, [self.first.uid, self.second.uid])
         self.assert_cooled(self.first, 4008)
+        self.assert_cooled(self.second, 4008)
+        self.assertIsNone(self.pool.affinity.get("fixture-session"))
+        self.refresh.assert_not_called()
 
+        self.reset_pool()
         with self.assertRaises(P.UpstreamStatus) as sse:
             list(P.iter_inner_sse(io.BytesIO(event("error", code=4008))))
         self.assertEqual(sse.exception.status, 429)
@@ -346,7 +355,9 @@ class ProviderRiskTests(unittest.TestCase):
         self.assert_cooled(self.first, 4008)
         self.assertEqual(self.second.to_dict(), self.second_before)
         self.refresh.assert_not_called()
-        self.assertEqual(self.pool.affinity.get("fixture-session"), self.first.uid)
+        self.assertIsNone(self.pool.affinity.get("fixture-session"))
+        self.assertTrue(P.should_retry_envelope(sse.exception, False, 0))
+        self.assertFalse(P.should_retry_envelope(sse.exception, True, 0))
 
     def test_rate_limit_4011_is_429_and_cools_briefly(self):
         for raw in (False, True):
@@ -374,20 +385,29 @@ class ProviderRiskTests(unittest.TestCase):
                 for raw in (False, True):
                     with self.subTest(path=path, streaming=streaming, raw=raw):
                         self.reset_pool()
-                        if raw:
-                            upstream = http_error(429, {"error": {"code": "4008", "message": SECRET}})
-                        else:
-                            upstream = io.BytesIO(event("error", code=4008, message=SECRET))
-                        self.transport.side_effect = [upstream]
+                        def upstream_error():
+                            if raw:
+                                return http_error(429, {"error": {"code": "4008", "message": SECRET}})
+                            return io.BytesIO(event("error", code=4008, message=SECRET))
+                        # Both pool accounts refuse before output -> final 429.
+                        self.transport.side_effect = [upstream_error(), upstream_error()]
                         handler = self.request(path, streaming)
                         self.assert_quota_terminal(handler, path, streaming and not raw)
-                        self.transport.assert_called_once()
+                        anthropic_stream = path.endswith("/messages") and streaming and not raw
+                        self.assertEqual(self.transport.call_count, 1 if anthropic_stream else 2)
                         self.refresh.assert_not_called()
-                        self.sleep.assert_not_called()
-                        self.assertEqual(self.pool.picked, [self.first.uid])
-                        self.assert_cooled(self.first, 4008, handshake=not raw)
-                        self.assertEqual(self.second.to_dict(), self.second_before)
-                        self.assertEqual(self.pool.affinity.get("fixture-session"), self.first.uid)
+                        if anthropic_stream:
+                            # Anthropic streaming intentionally never reopens after
+                            # SSE headers; only the first account is quarantined.
+                            self.assertEqual(self.pool.picked, [self.first.uid])
+                            self.assert_cooled(self.first, 4008, handshake=True)
+                            self.assertEqual(self.second.to_dict(), self.second_before)
+                        else:
+                            self.assertEqual(self.pool.picked, [self.first.uid, self.second.uid])
+                            self.assert_cooled(self.first, 4008, handshake=not raw)
+                            self.assert_cooled(self.second, 4008, handshake=not raw)
+                            self.assertFalse(self.first.ready())
+                            self.assertFalse(self.second.ready())
                         P.record_usage.assert_not_called()
 
     def assert_cooled(self, account, code, handshake=False):

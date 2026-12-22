@@ -406,10 +406,12 @@ def _device_identity(account):
     a = _as_map(account)
     uid = _uid_of(a)
     extra = a.get("extra") if isinstance(a.get("extra"), dict) else {}
-    dev = (a.get("device_id") or extra.get("device_id")
-           or os.environ.get("TRAE_DEVICE_ID") or fp.trae_device_id(uid)).strip()
-    mid = (a.get("machine_id") or extra.get("machine_id")
-           or os.environ.get("TRAE_MACHINE_ID") or fp.trae_machine_id(uid)).strip()
+    raw_dev = (a.get("device_id") or extra.get("device_id")
+               or os.environ.get("TRAE_DEVICE_ID") or "").strip()
+    raw_mid = (a.get("machine_id") or extra.get("machine_id")
+               or os.environ.get("TRAE_MACHINE_ID") or "").strip()
+    # Issue #37: CN chat device must be 15 digits + 64-hex machine id.
+    dev, mid = fp.cn_chat_device(uid, raw_dev, raw_mid)
     return uid, str(dev), str(mid)
 
 

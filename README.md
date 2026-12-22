@@ -496,6 +496,24 @@ TRAE_AGENT_V3_MAX_TOTAL_IMAGE_BYTES=20971520
 
 三个入口均支持该模型：`/v1/chat/completions`（流式增量 / 非流式）、`/v1/responses`、`/v1/messages`（Anthropic Messages），以及 `/v1/agent/chat` 与账号「测试」。旧 SOLO `llm_utils_chat` 通道继续服务其他 CN 模型；`TRAE_SOLO_MAX_IMAGE_BYTES` / `TRAE_SOLO_MAX_TOTAL_IMAGE_BYTES` 仍只作用于旧 SOLO 通道。
 
+### v5 新模型通道、设备绑定、积分明细与实时刷新（v1.14.0）
+
+- **v5 通道（#20）**：新增 `trae_v5.py`，`minimax-m4`、`minimax-m3.1-flash`、`qwen-3.6-plus`、`glm-5.4` 等 10 个新模型在 `/v1/models` 中默认标记为可用并走 v5 推理通道；套餐不包含的模型会如实返回上游错误。设置 `TRAE_V5_DISABLE=1` 可禁用。
+- **CN 设备绑定换票（#37 / #34）**：刷新 CN token 时优先走 `/trae/api/v3/oauth/ExchangeToken` + ECDSA P-256 `DeviceProof`（桌面导入账号自动复用本机 `icube-dc:<holderId>` 私钥与 `telemetry.machineId`），全链路请求头统一为 15 位数字 `device_id` + 64 位 hex `machine_id`。
+- **4008 换号与余额隔离（#38）**：未输出任何字节前遇 `4008` 自动解绑会话粘性、标记账号 `exhausted` 并同请求换号；冷却到期但未拿到新鲜正余额快照前不会重新选中。
+- **积分明细与实时刷新（#28）**：账号页提供「明细」弹窗与 `GET /accounts/credits/grants`、`GET /accounts/credits/usage` 接口（日消耗趋势落盘 `usage/credit-history.jsonl`）；面板每 5s 拉取最新账号与余额，超过 15s 自动触发一次后台刷新，推理写账后也会防抖刷新该账号官方余额。
+- **本地上下文预算估算**：`estimate_context_tokens()` 对内联 base64 图片按固定 1200 tokens 估算，非 CJK 字符按 0.25 token/char 估算；agent-v3 / v5 原生通道在 prompt 未超窗时自动夹紧客户端输出预留，避免误报 400。
+
+相关环境变量：
+
+```dotenv
+TRAE_V5_DISABLE=0                  # 设为 1 禁用 v5 新模型通道
+TRAE_LOW_CREDIT_FLOOR=0            # 剩余积分 <= 该值时跳过选号
+TRAE_CREDITS_AUTO_REFRESH=1        # 推理成功后自动防抖刷新官方余额
+TRAE_CREDITS_REFRESH_DELAY=1.2     # 推理完成后延迟多少秒触发刷新
+TRAE_CREDITS_REFRESH_MIN_INTERVAL=8 # 单账号最小自动刷新间隔（秒）
+```
+
 ### 缓存命中与积分消耗
 
 - **旧 SOLO**：请求体带稳定的 `session_id`（按 API Key + 显式会话 ID，缺省用首条 user 消息派生）和每请求唯一的 `request_id`。Trae 按 `session_id` 归组多轮用量；不带它时每轮都会被当成新对话，prompt cache 无法连续命中、用量明细也会碎成多条。

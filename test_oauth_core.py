@@ -188,9 +188,9 @@ class TestStart(ManagerCase):
         }
         for key, value in expected.items():
             self.assertEqual(query.get(key), [value], key)
-        self.assertRegex(query["machine_id"][0], r"^[0-9a-f]{32}$")
+        self.assertRegex(query["machine_id"][0], r"^[0-9a-f]{64}$")
         self.assertEqual(query["x_machine_id"][0], query["machine_id"][0])
-        self.assertRegex(query["device_id"][0], r"^[1-9][0-9]{15}$")
+        self.assertRegex(query["device_id"][0], r"^[1-9][0-9]{14}$")
         self.assertEqual(query["x_device_id"][0], query["device_id"][0])
         self.assertRegex(query["code_challenge"][0], r"^[A-Za-z0-9_-]{43}$")
         session = manager._sessions[started["state"]]
@@ -275,8 +275,8 @@ class TestPrimaryCallback(ManagerCase):
         self.assertIn(row["account"]["username"], ("", "Alice"))
         self.assertGreater(row["expired_at"], int(time.time()))
         self.assertGreater(row["refresh_expired_at"], row["expired_at"])
-        self.assertRegex(row["extra"]["device_id"], r"^[1-9][0-9]{15}$")
-        self.assertRegex(row["extra"]["machine_id"], r"^[0-9a-f]{32}$")
+        self.assertRegex(row["extra"]["device_id"], r"^[1-9][0-9]{14}$")
+        self.assertRegex(row["extra"]["machine_id"], r"^[0-9a-f]{64}$")
         self.assertEqual(row["extra"]["deviceInfo"]["PlatformCode"], "IDE_PC")
         self.assertEqual(row["extra"]["deviceInfo"]["DeviceType"], "PC")
         self.assertEqual(row["extra"]["deviceInfo"]["ClientVersion"], "3.3.100")

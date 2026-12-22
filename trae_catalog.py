@@ -847,6 +847,13 @@ def _normalize_live_raw(raw):
     return row
 
 
+V5_MODEL_KEYS = frozenset({
+    "minimax-m4", "minimax-m4-highspeed", "minimax-m3.1-flash",
+    "glm-5.4", "qwen4-max", "qwen-3.6-plus", "kimi-k3.1-pro",
+    "kimi-k3.1-pro-highspeed", "doubao-seed-2.2-turbo", "minimax-m2.7",
+})
+
+
 def _merge_dynamic(realm, items, source_tag):
     """Join advisory UI metadata to this realm's chat snapshot, never inference state."""
     known = {m["upstream_key"]: m for m in models_for_realm(realm)}
@@ -857,10 +864,20 @@ def _merge_dynamic(realm, items, source_tag):
         if key in merged:
             continue
         base = known.get(key)
+        v5_key = key in V5_MODEL_KEYS
         entry = deepcopy(base) if base is not None else {
             "upstream_key": key, "key": key, "name": key, "display_name": key,
             "aliases": [key], "price": None,
         }
+        if base is None and v5_key:
+            # Issue #20: new CN models are callable via native v5/generate even
+            # though the legacy llm_utils_chat table does not list them.
+            entry.update({
+                "solo_transport": "v5", "max_tokens": 64000,
+                "context_window": row.get("context_window") or 116000,
+                "thinking": {"supported": True, "options": [], "default_level": "high"},
+                "enabled": True, "status": True, "selectable": True,
+            })
         groups = list(dict.fromkeys([*(entry.get("groups") or []), *row.pop("groups")]))
         thinking = row.pop("thinking", {})
         if thinking:
@@ -869,11 +886,12 @@ def _merge_dynamic(realm, items, source_tag):
         if "display_name" in row:
             entry["catalog_display_name"] = row.pop("display_name")
         entry.update(row, groups=groups, realm=realm, dynamic=True, dynamic_source=source_tag,
-                     chat=True, transport_known=(base is not None), catalog_only=(base is None))
+                     chat=True, transport_known=(base is not None or v5_key),
+                     catalog_only=(base is None and not v5_key))
         eligible = not (row.get("status") is False or row.get("selectable") is False)
         entry["catalog_eligible"] = eligible if not eligible or (
             row.get("status") is True and row.get("selectable") is True) else None
-        entry["available"] = (base is not None and eligible
+        entry["available"] = ((base is not None or v5_key) and eligible
                               and entry.get("enabled") is not False
                               and entry.get("status") is not False
                               and entry.get("selectable") is not False)
@@ -1180,10 +1198,11 @@ def selftest(verbose=True):
     remote_map = {m["upstream_key"]: m for m in remote_models}
     glm54 = remote_map.get("glm-5.4") or {}
     check("实时目录: source=dynamic", remote_src == "dynamic", remote_src)
-    check("实时目录: 新模型追加且标 catalog_only",
-          glm54.get("catalog_only") is True
-          and glm54.get("transport_known") is False,
-          (glm54.get("catalog_only"), glm54.get("transport_known")))
+    check("实时目录: v5 新模型标记为可用 transport", 
+          glm54.get("catalog_only") is False and glm54.get("available") is True
+          and glm54.get("transport_known") is True
+          and glm54.get("solo_transport") == "v5",
+          (glm54.get("catalog_only"), glm54.get("transport_known"), glm54.get("solo_transport")))
     check("实时目录: context_window_tokens -> context_window",
           glm54.get("context_window") == 116000
           and glm54.get("context_window_max") == 1000000,

@@ -7504,6 +7504,7 @@ function accountRow(a){
     +     '<button class="sec mini" onclick="toggleAccount(&quot;' + uidAttr + '&quot;,' + (!a.enabled) + ', this)">' + (a.enabled ? '停用' : '启用') + '</button>'
     +     '<button class="sec mini" onclick="testAccount(&quot;' + uidAttr + '&quot;, this)">测试</button>'
     +     '<button class="sec mini" onclick="refreshOne(&quot;' + uidAttr + '&quot;, this)">刷新</button>'
+    +     '<button class="sec mini" onclick="openCreditDetail(&quot;' + uidAttr + '&quot;)">明细</button>'
     +     '<button class="sec mini" onclick="editAccountNote(&quot;' + uidAttr + '&quot;, this)">备注</button>'
     +   '</div>'
     +   '<div style="display:flex;gap:4px;justify-content:center">'
@@ -7719,6 +7720,34 @@ function renderAccounts(){
 + ' · 点击表头排序（再次点击反向，第三次恢复默认；Shift+点击「积分」按已用额度）</span></div>';
 }
 
+var _CREDITS_AUTO_AT = 0;
+var _CREDITS_AUTO_BUSY = false;
+function _accountFreshTs(a){
+  const c = a && a.credits;
+  return Number((c && c.updated_at) || (a && (a.creditsUpdatedAt || a.usageUpdatedAt)) || 0);
+}
+// Live credits: reload pulls the latest server-side official snapshot; a
+// stale (>15s) or missing snapshot triggers one upstream refresh automatically.
+async function autoRefreshCredits(force){
+  if(_CREDITS_AUTO_BUSY) return;
+  const now = Date.now();
+  if(!force && now - _CREDITS_AUTO_AT < 12000) return;
+  const accts = window.ACCOUNTS || [];
+  const stale = accts.some(a => a.enabled !== false && (!a.credits || (now / 1000 - _accountFreshTs(a)) > 15));
+  if(!stale && !force) return;
+  _CREDITS_AUTO_BUSY = true;
+  _CREDITS_AUTO_AT = now;
+  try{
+    const r = await postJSON('/accounts/credits', {});
+    window.ACCOUNTS = r.accounts || window.ACCOUNTS || [];
+    renderAccounts();
+    adminSyncGroups(); adminRenderOverview();
+    updateUI();
+    if(typeof CREDIT_MODAL_UID !== 'undefined' && CREDIT_MODAL_UID) renderCreditDetail();
+  }catch(e){ console.warn('auto credits refresh failed:', e); }
+  finally{ _CREDITS_AUTO_BUSY = false; }
+}
+
 async function loadAccounts(){
   try{
     const [acct, byAcct] = await Promise.all([getJSON('/accounts?realm=all'), getJSON('/usage/by-account')]);
@@ -7728,13 +7757,8 @@ async function loadAccounts(){
     renderAccounts();
     adminSyncGroups(); adminRenderOverview();
     updateUI();
-    // Auto-fetch credits once if not present
-    if(window.ACCOUNTS.length && window.ACCOUNTS.some(a => !a.credits)){
-      postJSON('/accounts/credits', {}).then(r => {
-        window.ACCOUNTS = r.accounts || ACCOUNTS;
-        renderAccounts();
-      }).catch(()=>{});
-    }
+    if(typeof CREDIT_MODAL_UID !== 'undefined' && CREDIT_MODAL_UID) renderCreditDetail();
+    autoRefreshCredits(false);
   }catch(e){ toast('账号加载失败: ' + e.message); }
 }
 
@@ -8988,8 +9012,16 @@ async function startDashboard(){
     setInterval(refresh, 5000),
     setInterval(loadSchedulerStatus, 30000),
     setInterval(() => { if(currentMainTab === 'analytics') loadInsights(); }, 30000),
-    setInterval(loadAccounts, 15000),
+    setInterval(() => { if(PANEL_READY && !document.hidden) loadAccounts(); }, 5000),
+    setInterval(() => { if(PANEL_READY && !document.hidden) autoRefreshCredits(false); }, 15000),
   ];
+  if(!window.__creditsLiveHooked){
+    window.__creditsLiveHooked = true;
+    document.addEventListener('visibilitychange', function(){
+      if(!document.hidden && PANEL_READY) loadAccounts();
+    });
+    window.addEventListener('focus', function(){ if(PANEL_READY) loadAccounts(); });
+  }
 }
 
 async function saveModelContext(model, label){
@@ -10976,5 +11008,212 @@ function renderStats(d){
 }
 </script>
 
+<div class="modal-mask" id="creditDetailModal" onclick="if(event.target===this)closeCreditDetail()">
+  <div class="modal credit-detail-modal" role="dialog" aria-modal="true" aria-labelledby="creditDetailTitle" style="width:min(1080px,100%)">
+    <div class="modal-hd">
+      <h2 id="creditDetailTitle">积分明细</h2>
+      <button class="modal-x" onclick="closeCreditDetail()" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-bd" id="creditDetailBody">
+      <div id="creditDetailContent"><div class="stat-empty">加载中…</div></div>
+    </div>
+    <div class="modal-ft">
+      <button class="sec" id="btnCreditDetailRefresh" onclick="refreshCreditDetail(CREDIT_MODAL_UID,false)">刷新明细</button>
+      <button class="sec" onclick="closeCreditDetail()">关闭</button>
+    </div>
+  </div>
+</div>
+<style>
+.credit-detail-modal{max-height:90vh}
+.credit-detail-modal .modal-bd{padding:16px 20px;background:#f8fafc}
+.cd-hero{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+@media(max-width:760px){.cd-hero{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.cd-stat{background:#fff;border:1px solid var(--line);border-radius:12px;padding:14px 16px;min-height:92px}
+.cd-stat .k{font-size:12px;color:var(--dim);font-weight:600}
+.cd-stat .v{font-size:26px;font-weight:800;margin-top:6px;font-variant-numeric:tabular-nums;color:var(--fg)}
+.cd-stat .s{font-size:11px;color:var(--dim);margin-top:3px}
+.cd-stat .v.good{color:#16a34a}.cd-stat .v.warn{color:#d97706}
+.cd-util{margin:14px 4px 10px}
+.cd-util .row{display:flex;justify-content:space-between;font-size:12px;color:var(--dim);margin-bottom:5px;gap:12px;flex-wrap:wrap}
+.cd-bar{height:7px;border-radius:999px;background:#e2e8f0;overflow:hidden}
+.cd-bar i{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,#6366f1,#22c55e)}
+.cd-checkin{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;background:#fff;border:1px solid var(--line);border-radius:10px;padding:12px 14px;font-size:12px;margin-bottom:14px;color:var(--fg)}
+.cd-pill{display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid transparent;white-space:nowrap}
+.cd-pill.ok{color:#15803d;background:#dcfce7;border-color:#bbf7d0}.cd-pill.warn{color:#b45309;background:#fef3c7;border-color:#fde68a}
+.cd-pill.bad{color:#b91c1c;background:#fee2e2;border-color:#fecaca}.cd-pill.muted{color:#64748b;background:#f1f5f9;border-color:#e2e8f0}
+.cd-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+.cd-toolbar .cd-title{font-size:14px;font-weight:700;margin-right:4px}
+.cd-toolbar .cd-actions{margin-left:auto;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.cd-toolbar button{padding:5px 12px;border-radius:999px;border:1px solid var(--line);background:#fff;color:var(--fg);font-size:12px;box-shadow:none}
+.cd-toolbar button.on{border-color:#6366f1;color:#4f46e5;background:#eef2ff}
+.cd-toolbar input,.cd-toolbar select{border:1px solid var(--line);background:#fff;border-radius:8px;padding:6px 10px;font-size:12px;color:var(--fg);font-family:inherit}
+.cd-toolbar input{width:190px}
+.cd-table-wrap{background:#fff;border:1px solid var(--line);border-radius:12px;overflow:auto;max-height:48vh}
+.cd-table{width:100%;border-collapse:collapse;font-size:12px}
+.cd-table th{position:sticky;top:0;background:#f1f5f9;color:#475569;text-align:left;padding:10px 12px;font-weight:700;white-space:nowrap;z-index:1}
+.cd-table td{padding:12px;border-top:1px solid #eef2f7;vertical-align:top}
+.cd-pack-name{font-weight:700;font-size:13px;color:var(--fg);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.cd-pack-sub{color:var(--dim);font-size:11px;margin-top:4px;line-height:1.55;word-break:break-all}
+.cd-exp{font-weight:700;margin-top:2px}.cd-exp.ok{color:#15803d}.cd-exp.warn{color:#b45309}.cd-exp.bad{color:#b91c1c}
+.cd-date{font-size:11px;color:var(--dim);line-height:1.6;margin-top:3px;white-space:nowrap}
+.cd-num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;font-weight:600}
+.cd-num.used{color:#64748b;font-weight:500}.cd-num.remain{color:#15803d;font-weight:800}
+.cd-use{display:flex;align-items:center;gap:8px;min-width:118px}.cd-use .bar{flex:1;height:6px;background:#e2e8f0;border-radius:999px;overflow:hidden;min-width:46px}.cd-use .bar i{display:block;height:100%;background:#f59e0b;border-radius:999px}
+.cd-empty{padding:30px 16px;text-align:center;color:var(--dim);font-size:12px}
+</style>
+<script>
+var CREDIT_MODAL_UID = null, CREDIT_MODAL_FILTER = "all", CREDIT_MODAL_QUERY = "", CREDIT_MODAL_SORT = "expiry";
+function _creditFindAccount(uid){
+  const list = window.ACCOUNTS || [];
+  const key = String(uid == null ? "" : uid);
+  return list.find(a => String(a.uid || "") === key || String(a.uidHash || "") === key || String(a.uidTail || "") === key) || null;
+}
+function _creditNum(v, digits){
+  if(v === null || v === undefined || v === "" || !isFinite(Number(v))) return "—";
+  const n = Number(v);
+  const d = digits == null ? (Math.abs(n - Math.round(n)) > 0.0001 ? 2 : 0) : digits;
+  return n.toLocaleString("zh-CN", {minimumFractionDigits: d, maximumFractionDigits: d});
+}
+function _creditDate(ts, seconds){
+  if(!ts) return "—";
+  let ms = Number(ts) * 1000;
+  if(!isFinite(ms) || ms <= 0) return "—";
+  const d = new Date(ms);
+  const p = n => String(n).padStart(2, "0");
+  return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+}
+function _creditExpiry(p){
+  const exp = Number(p && p.expires_at || 0);
+  if(!exp) return {text: "长期有效", tone: "muted", days: null};
+  const left = exp - Date.now() / 1000;
+  if(left <= 0) return {text: "已过期", tone: "bad", days: 0};
+  const days = Math.max(1, Math.ceil(left / 86400));
+  return {text: "剩 " + days + " 天", tone: days <= 7 ? "warn" : "ok", days: days};
+}
+function _creditStatusBadge(p){
+  const st = p.status || "";
+  if(st === "expired") return "<span class=\"cd-pill muted\">已过期</span>";
+  if(st === "exhausted" || Number(p.remain) <= 0) return "<span class=\"cd-pill muted\">已用完</span>";
+  if(st === "pending") return "<span class=\"cd-pill muted\">未生效</span>";
+  return "<span class=\"cd-pill ok\">生效中</span>";
+}
+function openCreditDetail(uid){
+  CREDIT_MODAL_UID = uid; CREDIT_MODAL_FILTER = "all"; CREDIT_MODAL_QUERY = ""; CREDIT_MODAL_SORT = "expiry";
+  const m = document.getElementById("creditDetailModal");
+  if(!m) return;
+  m.classList.add("show");
+  renderCreditDetail();
+  const a = _creditFindAccount(uid);
+  if(!a || !a.credits || (Date.now() / 1000 - _accountFreshTs(a)) > 15) refreshCreditDetail(uid, true);
+}
+function closeCreditDetail(){
+  const m = document.getElementById("creditDetailModal");
+  if(m) m.classList.remove("show");
+  CREDIT_MODAL_UID = null;
+}
+function renderCreditDetail(){
+  const box = document.getElementById("creditDetailContent");
+  if(!box) return;
+  const a = _creditFindAccount(CREDIT_MODAL_UID);
+  if(!a){ box.innerHTML = "<div class=\"cd-empty\">未找到该账号</div>"; return; }
+  const cr = a.credits || {};
+  const title = document.getElementById("creditDetailTitle");
+  if(title) title.textContent = (a.nickname || a.uid || "账号") + " · 积分明细";
+  let grants = Array.isArray(cr.grants) ? cr.grants.slice() : [];
+  if(!grants.length && Array.isArray(cr.composition)) grants = cr.composition.map((p, i) => Object.assign({index: i, status: (Number(p.remain) > 0 ? "active" : "exhausted"), active: Number(p.remain) > 0, total: p.size != null ? p.size : p.total, used: p.used, remain: p.remain, expires_at: p.expires_at || 0, starts_at: p.starts_at || 0, name: p.name || "积分包", group: p.group || "", source: p.source || "", kind: p.kind || "pack", unit: p.unit || cr.unit || "credit"}, p));
+  const isUsd = (cr.unit === "usd");
+  const total = Number(cr.limit != null ? cr.limit : cr.total || 0);
+  const used = Number(cr.used || 0);
+  const remain = Number(cr.remain || 0);
+  let nearest = null;
+  grants.forEach(p => { const exp = Number(p.expires_at || 0); if(Number(p.remain) > 0 && exp > Date.now() / 1000 && (!nearest || exp < Number(nearest.expires_at))) nearest = p; });
+  const nInfo = nearest ? _creditExpiry(nearest) : null;
+  const util = total > 0 ? Math.min(100, Math.max(0, used / total * 100)) : 0;
+  const updated = cr.updated_at || a.creditsUpdatedAt || a.usageUpdatedAt || 0;
+  const updatedTxt = typeof updated === "number" ? _creditDate(updated) : String(updated || "—");
+  const checkinOk = cr.checked_in === true;
+  const unitTxt = isUsd ? "美元" : "积分";
+  let nearestHtml = "<div class=\"s\">没有即将到期的可用额度</div>";
+  if(nearest){
+    const nd = nInfo.days == null ? "长期" : (nInfo.days <= 0 ? "已到期" : ("剩 " + nInfo.days + " 天"));
+    nearestHtml = "<div class=\"s\">" + esc(_creditDate(nearest.expires_at).slice(5, 10)) + " 到期 · " + _creditNum(nearest.remain) + " " + unitTxt + "</div>";
+  }
+  let html = "<div class=\"cd-hero\">"
+    + "<div class=\"cd-stat\"><div class=\"k\">剩余可用" + unitTxt + "</div><div class=\"v good\">" + _creditNum(remain) + "</div><div class=\"s\">" + (cr.plan ? esc(cr.plan) : "当前账号") + "</div></div>"
+    + "<div class=\"cd-stat\"><div class=\"k\">累计消耗</div><div class=\"v\">" + _creditNum(used) + "</div><div class=\"s\">官方快照口径</div></div>"
+    + "<div class=\"cd-stat\"><div class=\"k\">累计发放</div><div class=\"v\">" + _creditNum(total) + "</div><div class=\"s\">" + (cr.grants ? cr.grants.length : 0) + " 个权益包</div></div>"
+    + "<div class=\"cd-stat\"><div class=\"k\">最近将过期</div><div class=\"v\" style=\"font-size:22px\">" + (nearest ? esc(nInfo.days == null ? "长期" : ("剩 " + nInfo.days + " 天")) : "—") + "</div>" + nearestHtml + "</div>"
+    + "</div>";
+  html += "<div class=\"cd-util\"><div class=\"row\"><span>额度利用率：<b>" + util.toFixed(1) + "%</b></span><span>更新时间：" + esc(updatedTxt) + "</span></div><div class=\"cd-bar\"><i style=\"width:" + util.toFixed(1) + "%\"></i></div></div>";
+  html += "<div class=\"cd-checkin\"><span>每日签到：" + (checkinOk ? "<span class=\"cd-pill ok\">今日已签到</span>" : "<span class=\"cd-pill warn\">今日未签到</span>") + "</span>"
+    + (cr.checkin ? "<span>累计签到奖励：<b>" + _creditNum(cr.checkin) + "</b></span>" : "")
+    + (cr.checkin_at ? "<span>最近签到：" + esc(String(cr.checkin_at)) + "</span>" : "")
+    + (a.realm ? "<span>区域：<b>" + (a.realm === "cn" ? "国内版" : "国际版") + "</b></span>" : "")
+    + (a.enabled === false ? "<span class=\"cd-pill muted\">已停用</span>" : "") + "</div>";
+  html += "<div class=\"cd-toolbar\"><span class=\"cd-title\">套餐权益包明细</span><span class=\"cd-pill muted\">共 " + grants.length + " 个</span><span class=\"cd-actions\">"
+    + "<button class=\"\" data-cdf=\"all\" onclick=\"setCreditDetailFilter(this.dataset.cdf)\">全部</button>"
+    + "<button class=\"\" data-cdf=\"remain\" onclick=\"setCreditDetailFilter(this.dataset.cdf)\">有剩余</button>"
+    + "<button class=\"\" data-cdf=\"soon\" onclick=\"setCreditDetailFilter(this.dataset.cdf)\">即将到期</button>"
+    + "<button class=\"\" data-cdf=\"closed\" onclick=\"setCreditDetailFilter(this.dataset.cdf)\">已用完/过期</button>"
+    + "<input id=\"creditDetailSearch\" type=\"search\" placeholder=\"搜索包名/来源/代码…\" value=\"" + esc(CREDIT_MODAL_QUERY) + "\" oninput=\"CREDIT_MODAL_QUERY=this.value;renderCreditDetailList()\">"
+    + "<select id=\"creditDetailSort\" onchange=\"CREDIT_MODAL_SORT=this.value;renderCreditDetailList()\"><option value=\"expiry\">最快到期优先</option><option value=\"remain\">剩余从多到少</option><option value=\"total\">额度从大到小</option><option value=\"name\">按名称</option></select>"
+    + "</span></div><div id=\"creditDetailList\"></div>";
+  box.innerHTML = html;
+  const sel = document.getElementById("creditDetailSort"); if(sel){ sel.value = CREDIT_MODAL_SORT; }
+  renderCreditDetailList();
+}
+function setCreditDetailFilter(f){ CREDIT_MODAL_FILTER = f || "all"; renderCreditDetail(); }
+function renderCreditDetailList(){
+  const box = document.getElementById("creditDetailList");
+  if(!box) return;
+  const a = _creditFindAccount(CREDIT_MODAL_UID); const cr = (a && a.credits) || {};
+  let packs = Array.isArray(cr.grants) ? cr.grants.slice() : [];
+  if(!packs.length && Array.isArray(cr.composition)) packs = cr.composition.map((p, i) => Object.assign({index: i, status: Number(p.remain) > 0 ? "active" : "exhausted", total: p.size != null ? p.size : p.total, used: p.used, remain: p.remain, expires_at: p.expires_at || 0, starts_at: p.starts_at || 0, name: p.name || "积分包", group: p.group || "", source: p.source || "", kind: p.kind || "pack"}, p));
+  const now = Date.now() / 1000;
+  const q = String(CREDIT_MODAL_QUERY || "").trim().toLowerCase();
+  let rows = packs.filter(p => {
+    const st = String(p.status || ""); const rem = Number(p.remain || 0); const exp = Number(p.expires_at || 0);
+    if(CREDIT_MODAL_FILTER === "remain" && !(rem > 0.000001 && st !== "expired")) return false;
+    if(CREDIT_MODAL_FILTER === "soon" && !(rem > 0.000001 && exp > now && (exp - now) <= 7 * 86400 && st !== "expired")) return false;
+    if(CREDIT_MODAL_FILTER === "closed" && !(st === "expired" || st === "exhausted" || rem <= 0.000001)) return false;
+    if(q && !((String(p.name || "") + " " + String(p.group || "") + " " + String(p.source || "") + " " + String(p.id || "") + " " + String(p.kind || "")).toLowerCase().includes(q))) return false;
+    return true;
+  });
+  if(CREDIT_MODAL_SORT === "remain") rows.sort((x, y) => Number(y.remain || 0) - Number(x.remain || 0));
+  else if(CREDIT_MODAL_SORT === "total") rows.sort((x, y) => Number(y.total || 0) - Number(x.total || 0));
+  else if(CREDIT_MODAL_SORT === "name") rows.sort((x, y) => String(x.name || "").localeCompare(String(y.name || ""), "zh-CN"));
+  else rows.sort((x, y) => { const ex = Number(x.expires_at || 0) || Number.MAX_SAFE_INTEGER; const ey = Number(y.expires_at || 0) || Number.MAX_SAFE_INTEGER; return ex - ey; });
+  document.querySelectorAll("#creditDetailContent [data-cdf]").forEach(btn => { btn.classList.toggle("on", btn.dataset.cdf === CREDIT_MODAL_FILTER); });
+  if(!rows.length){ box.innerHTML = "<div class=\"cd-table-wrap\"><div class=\"cd-empty\">没有符合条件的权益包</div></div>"; return; }
+  const unitTxt = cr.unit === "usd" ? "$" : "";
+  const body = rows.map(p => {
+    const info = _creditExpiry(p); const total = Number(p.total || 0); const used = Number(p.used || 0); const rem = Number(p.remain || 0);
+    const pct = total > 0 ? Math.min(100, Math.max(0, used / total * 100)) : 0;
+    const expTxt = p.expires_at ? _creditDate(p.expires_at) : "长期有效";
+    const startTxt = p.starts_at ? ("自 " + esc(_creditDate(p.starts_at))) : "";
+    const sub = [p.group, p.kind === "pack" ? "资源包/奖励" : (p.kind === "plan" ? "套餐内" : String(p.kind || "")), p.source ? ("来源 " + esc(String(p.source).slice(0, 42))) : "", p.id ? ("ID " + esc(String(p.id).slice(0, 36))) : ""].filter(Boolean).join(" · ");
+    return "<tr><td><div class=\"cd-pack-name\">" + esc(p.name || "积分包") + _creditStatusBadge(p) + "</div><div class=\"cd-pack-sub\">" + sub + "</div></td>"
+      + "<td><div class=\"cd-exp " + info.tone + "\">" + esc(info.text) + "</div><div class=\"cd-date\">" + esc(expTxt) + "<br>" + startTxt + "</div></td>"
+      + "<td class=\"cd-num\">" + unitTxt + _creditNum(total) + "</td>"
+      + "<td class=\"cd-num used\">" + unitTxt + _creditNum(used) + "</td>"
+      + "<td class=\"cd-num remain\">" + unitTxt + _creditNum(rem) + "</td>"
+      + "<td><div class=\"cd-use\"><span style=\"font-variant-numeric:tabular-nums;min-width:42px\">" + pct.toFixed(1) + "%</span><div class=\"bar\"><i style=\"width:" + pct.toFixed(1) + "%\"></i></div></div></td></tr>";
+  }).join("");
+  box.innerHTML = "<div class=\"cd-table-wrap\"><table class=\"cd-table\"><thead><tr><th>套餐包 / 来源与属性</th><th>到期倒计时 / 有效期</th><th style=\"text-align:right\">总额度</th><th style=\"text-align:right\">已用</th><th style=\"text-align:right\">剩余可用</th><th>利用率</th></tr></thead><tbody>" + body + "</tbody></table></div>";
+}
+async function refreshCreditDetail(uid, silent){
+  if(_CREDITS_AUTO_BUSY && !silent) return;
+  const btn = document.getElementById("btnCreditDetailRefresh");
+  if(btn){ btn.disabled = true; btn.textContent = "刷新中…"; }
+  try{
+    const r = await postJSON("/accounts/credits", {uid: uid});
+    if(r && r.accounts){ window.ACCOUNTS = r.accounts; renderAccounts(); adminSyncGroups(); adminRenderOverview(); updateUI(); }
+    renderCreditDetail();
+    if(!silent) toast("积分明细已刷新", "ok");
+  }catch(e){ if(!silent) toast("积分明细刷新失败: " + (e && e.message || e), "bad"); }
+  finally{ if(btn){ btn.disabled = false; btn.textContent = "刷新明细"; } }
+}
+document.addEventListener("keydown", function(e){ if(e.key === "Escape"){ const m = document.getElementById("creditDetailModal"); if(m && m.classList.contains("show")) closeCreditDetail(); } });
+</script>
 </body>
 </html>

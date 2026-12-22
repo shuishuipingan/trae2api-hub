@@ -328,7 +328,7 @@ import inspect as _inspect              # noqa: E402
 import threading as _threading          # noqa: E402
 import urllib.request as _urlreq        # noqa: E402
 
-_solo_src = _inspect.getsource(P.Handler._handle_agent_solo)
+_solo_src = _inspect.getsource(P.Handler._handle_agent_solo) + "\n" + _inspect.getsource(P.Handler._handle_agent_solo_attempt)
 check("9 SOLO 已接线 record_usage", "record_usage(" in _solo_src, "未接线")
 
 _orig_banned = P.is_model_banned

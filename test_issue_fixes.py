@@ -1,0 +1,519 @@
+# -*- coding: utf-8 -*-
+"""Regression tests for issues #38, #37, #28, #20 and local context reserve."""
+import base64
+import io
+import json
+import os
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+import trae_accounts as A
+import trae_client as C
+import trae_proxy as P
+import trae_usage as U
+import trae_v5 as V
+
+
+def _entitlement(total=850, consumed=268.04, packs=None):
+    if packs is None:
+        packs = [
+            {"display_desc": "免费", "group_name": "免费", "expire_time": int(time.time()) + 86400,
+             "entitlement_base_info": {"quota": {"enable_solo_agent": True}}},
+            {"display_desc": "每月登录赠送", "group_name": "每月登录积分",
+             "expire_time": int(time.time()) + 86400, "group_type": 3,
+             "entitlement_base_info": {"quota": {"credits_limit": 500}},
+             "usage": {"credits_amount": 268.04}},
+            {"display_desc": "签到奖励", "group_name": "每日签到",
+             "expire_time": int(time.time()) + 86400, "group_type": 1,
+             "entitlement_base_info": {"quota": {"credits_limit": 100}}, "usage": {}},
+            {"display_desc": "已用完", "group_name": "活动",
+             "expire_time": int(time.time()) + 86400,
+             "entitlement_base_info": {"quota": {"credits_limit": 50}},
+             "usage": {"credits_amount": 50}},
+        ]
+    return {"realm": "cn", "ent_usage": {
+        "is_credits_billing": True, "is_dollar_usage_billing": False,
+        "usage_summary": {"total_amount": total, "consumed_amount": consumed},
+        "user_entitlement_pack_list": packs,
+    }}
+
+
+class Issue38QuotaTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def account(self, uid, entitlement=None):
+        data = {"uid": uid, "realm": "cn", "token": "fixture-token",
+                "refresh_token": "fixture-refresh", "enabled": True,
+                "entitlement": entitlement}
+        acc = A.Account(data, directory=self.tmp.name)
+        acc.save()
+        return acc
+
+    def test_credit_remaining_and_exhausted_account_not_ready(self):
+        live = self.account("fixture-live", _entitlement())
+        self.assertAlmostEqual(live.credit_remaining(), 581.96, places=2)
+        self.assertTrue(live.ready())
+        dead = self.account("fixture-dead", _entitlement(total=100, consumed=100))
+        self.assertEqual(dead.credit_remaining(), 0.0)
+        self.assertFalse(dead.ready())
+        self.assertEqual(dead.status(), "exhausted")
+        unknown = self.account("fixture-unknown", {"realm": "cn", "ent_usage": {}})
+        self.assertIsNone(unknown.credit_remaining())
+        self.assertTrue(unknown.ready())
+
+    def test_low_credit_floor_and_quota_refusal_until_fresh_snapshot(self):
+        acc = self.account("fixture-floor", _entitlement(total=100, consumed=20))
+        with mock.patch.object(A, "LOW_CREDIT_FLOOR", 100.0):
+            self.assertFalse(acc.ready())
+            self.assertEqual(acc.status(), "exhausted")
+        acc.quota_refused_at = time.time()
+        self.assertFalse(acc.ready())
+        # Cooldown expiry alone must not bring a refused account back.
+        acc.cooldown_until = 0.0
+        self.assertFalse(acc.ready())
+        self.assertEqual(acc.status(), "exhausted")
+        # A fresh snapshot clears the refusal.
+        acc.set_usage(entitlement=_entitlement(total=1000, consumed=0), persist=False)
+        self.assertEqual(acc.quota_refused_at, 0.0)
+        self.assertTrue(acc.ready())
+
+    def test_4008_note_error_quarantines_account(self):
+        acc = self.account("fixture-note", _entitlement())
+        acc.note_error("Trae 4008: quota exhausted", code=4008, model="glm-5.3", cooldown=1800)
+        self.assertGreater(acc.quota_refused_at, 0)
+        self.assertGreater(acc.cooldown_until, time.time())
+        acc.cooldown_until = 0.0
+        self.assertFalse(acc.ready())
+
+    def test_solo_4008_before_output_rotates_and_rebinds(self):
+        first = self.account("fixture-first", _entitlement(total=100, consumed=0))
+        second = self.account("fixture-second", _entitlement())
+
+        class Pool:
+            def __init__(self):
+                self.accounts = [first, second]
+                self.affinity = A.SessionAffinity()
+                self.picked = []
+
+            def get(self, uid):
+                return next((a for a in self.accounts if a.uid == uid), None)
+
+            def pick(self, realm=None, exclude=None, model=None, session_key=None, **kw):
+                exclude = set(exclude or ())
+                bound = self.affinity.get(session_key) if session_key else None
+                order = sorted(self.accounts, key=lambda a: a.uid != bound)
+                for acc in order:
+                    if acc.uid not in exclude and acc.ready(model=model):
+                        self.picked.append(acc.uid)
+                        if session_key:
+                            self.affinity.bind(session_key, acc.uid)
+                        return acc
+                return None
+
+        pool = Pool()
+        calls = []
+
+        def fake_open(account, body, timeout):
+            calls.append(account.uid)
+            if len(calls) == 1:
+                raise P.ProviderQuota()
+            return io.BytesIO(
+                b'data: {"response":"ok-after-rotate","finish_reason":"stop",'
+                b'"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}\n'
+                b'data:[DONE]\n')
+
+        class Handler(P.Handler):
+            def __init__(self):
+                self.path = "/v1/chat/completions"
+                self.headers = {}
+                self.frames = []
+                self.status = None
+                self.result = None
+
+            def _model_precheck(self, *a, **k):
+                return None
+
+            def _effective_realm(self, model):
+                return "cn"
+
+            def _key_id_for_usage(self):
+                return "fixture-key"
+
+            def _json(self, status, obj):
+                self.status, self.result = status, obj
+
+            def _error(self, status, msg, kind=None):
+                self.status, self.result = status, {"error": {"message": msg, "type": kind}}
+
+            def _sse_begin(self):
+                self.status = 200
+                self.close_connection = False
+
+            def _sse_write(self, frame):
+                self.frames.append(frame)
+
+            def _sse_end(self):
+                pass
+
+        handler = Handler()
+        payload = {"model": "glm-5.3", "stream": True,
+                   "messages": [{"role": "user", "content": "hello fixture"}]}
+        with mock.patch.object(P, "POOL", pool), \
+                mock.patch.object(P, "_open_solo_chat", side_effect=fake_open), \
+                mock.patch.object(P, "enforce_model_context"), \
+                mock.patch.object(P, "record_usage"), \
+                mock.patch.object(P, "record_error"), \
+                mock.patch.object(P, "log"):
+            handler._handle_agent_solo(payload)
+        self.assertEqual(calls, ["fixture-first", "fixture-second"])
+        self.assertEqual(handler.status, 200)
+        body = b"".join(handler.frames).decode("utf-8", "replace")
+        self.assertIn("ok-after-rotate", body)
+        self.assertFalse(first.ready())
+        self.assertTrue(second.ready())
+        # Affinity was rebound to the healthy account.
+        self.assertEqual(len(pool.affinity.bindings), 1)
+        self.assertEqual(next(iter(pool.affinity.bindings.values()))[0], "fixture-second")
+
+    def test_solo_all_accounts_4008_returns_429(self):
+        first = self.account("fixture-a", _entitlement())
+        second = self.account("fixture-b", _entitlement())
+
+        class Pool:
+            def __init__(self):
+                self.accounts = [first, second]
+                self.affinity = A.SessionAffinity()
+
+            def get(self, uid):
+                return next((a for a in self.accounts if a.uid == uid), None)
+
+            def pick(self, realm=None, exclude=None, model=None, session_key=None, **kw):
+                exclude = set(exclude or ())
+                for acc in self.accounts:
+                    if acc.uid not in exclude and acc.ready(model=model):
+                        return acc
+                return None
+
+        pool = Pool()
+        calls = []
+
+        def fake_open(account, body, timeout):
+            calls.append(account.uid)
+            raise P.ProviderQuota()
+
+        class Handler(P.Handler):
+            def __init__(self):
+                self.path = "/v1/chat/completions"
+                self.headers = {}
+                self.status = None
+                self.result = None
+
+            def _model_precheck(self, *a, **k):
+                return None
+
+            def _effective_realm(self, model):
+                return "cn"
+
+            def _key_id_for_usage(self):
+                return "fixture-key"
+
+            def _json(self, status, obj):
+                self.status, self.result = status, obj
+
+        handler = Handler()
+        payload = {"model": "glm-5.3", "stream": True,
+                   "messages": [{"role": "user", "content": "all exhausted"}]}
+        with mock.patch.object(P, "POOL", pool), \
+                mock.patch.object(P, "_open_solo_chat", side_effect=fake_open), \
+                mock.patch.object(P, "enforce_model_context"), \
+                mock.patch.object(P, "record_error"), mock.patch.object(P, "log"):
+            handler._handle_agent_solo(payload)
+        self.assertEqual(calls, ["fixture-a", "fixture-b"])
+        self.assertEqual(handler.status, 429)
+        self.assertEqual(handler.result["error"]["code"], 4008)
+        self.assertEqual(handler.result["error"]["type"], "quota_exceeded")
+        self.assertFalse(first.ready())
+        self.assertFalse(second.ready())
+
+
+class Issue37DeviceBindingTests(unittest.TestCase):
+    def test_cn_chat_device_shape_stable(self):
+        import trae_fingerprint as fp
+        dev, mid = fp.cn_chat_device("1000000000000001", "1000000000000002", "")
+        self.assertRegex(dev, r"^[1-9][0-9]{14}$")
+        self.assertRegex(mid, r"^[0-9a-f]{64}$")
+        self.assertEqual((dev, mid), fp.cn_chat_device("1000000000000001", "1000000000000002", ""))
+        dev2, mid2 = fp.cn_chat_device("1000000000000001", "1234567890123456", "a" * 32)
+        self.assertRegex(dev2, r"^[1-9][0-9]{14}$")
+        self.assertRegex(mid2, r"^[0-9a-f]{64}$")
+        self.assertNotEqual(dev, dev2)
+
+    def test_bound_proof_verifies_over_newline_message(self):
+        priv, pub = C._new_device_key_pems()
+        proof = C.build_cn_bound_proof(C.PATH_EXCHANGE_TOKEN_V3, "ono9krqynydwx5",
+                                       "fixture-refresh", priv, timestamp=1700000000,
+                                       nonce="abc123")
+        self.assertEqual(proof["Timestamp"], 1700000000)
+        self.assertEqual(proof["Nonce"], "abc123")
+        raw = base64.b64decode(proof["Signature"])
+        self.assertGreater(len(raw), 64)  # DER sequence, not P1363
+        d = C.ec_private_key_from_pem(priv)
+        point = C.p256_public_point(d)
+        msg = "\n".join(["POST", C.PATH_EXCHANGE_TOKEN_V3, "ono9krqynydwx5",
+                          "fixture-refresh", "1700000000", "abc123"]).encode()
+        # Parse DER signature r,s and verify.
+        tag, body, _ = C._der_tlv(raw, 0)
+        self.assertEqual(tag, 0x30)
+        items = C._der_children(body)
+        r = int.from_bytes(items[0][1], "big")
+        s = int.from_bytes(items[1][1], "big")
+        self.assertTrue(C.p256_verify(point, msg, r, s))
+
+    def test_bound_exchange_payload_and_persistence(self):
+        priv, pub = C._new_device_key_pems()
+        account = {"uid": "1000000000000001", "realm": "cn", "token": "old-access",
+                   "refreshToken": "old-refresh", "source": "oauth",
+                   "extra": {"device_id": "123456789012345", "machine_id": "b" * 64,
+                             "privateKeyPEM": priv, "publicKeyPEM": pub}}
+        seen = []
+
+        class Resp:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def read(self):
+                return json.dumps(self.payload).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_open(req, timeout, proxy=None):
+            seen.append((req.full_url, json.loads(req.data.decode())))
+            return Resp({"Result": {"Token": "new-access", "RefreshToken": "new-refresh",
+                                    "TokenExpireAt": int(time.time() * 1000) + 3600 * 1000}})
+
+        with mock.patch.object(C, "_open", side_effect=fake_open), \
+                mock.patch.object(C, "_hosts", return_value=["https://api.trae.example"]):
+            fresh, errors = C._try_cn_bound_exchange(account, "old-refresh", timeout=5)
+        self.assertIsNotNone(fresh, errors)
+        self.assertTrue(fresh["deviceBound"])
+        self.assertTrue(fresh["deviceProofUsed"])
+        self.assertEqual(fresh["token"], "new-access")
+        self.assertEqual(fresh["device_id"], "123456789012345")
+        self.assertEqual(fresh["privateKeyPEM"], priv)
+        self.assertEqual(len(seen), 1)
+        url, body = seen[0]
+        self.assertTrue(url.endswith(C.PATH_EXCHANGE_TOKEN_V3))
+        self.assertIn("DeviceProof", body)
+        self.assertIn("DeviceInfo", body)
+        self.assertEqual(body["DeviceProof"]["Nonce"], body["DeviceProof"]["Nonce"])
+        self.assertIsInstance(body["DeviceProof"]["Timestamp"], int)
+        self.assertEqual(body["DeviceInfo"]["DevicePublicKey"], pub)
+
+    def test_refresh_fallback_keeps_generated_device_material(self):
+        account = {"uid": "9999999999999999", "realm": "cn", "token": "old-access",
+                   "refreshToken": "old-refresh", "source": "desktop"}
+        legacy = {"Result": {"Token": "legacy-access", "RefreshToken": "legacy-refresh",
+                             "TokenExpireAt": int(time.time() * 1000) + 3600 * 1000}}
+        with mock.patch.object(C, "_try_cn_bound_exchange", return_value=(None, ["bound rejected"])), \
+                mock.patch.object(C, "_post_no_auth", return_value=legacy), \
+                mock.patch.object(C, "_hosts", return_value=["https://api.trae.example"]):
+            fresh = C._refresh_account_request(account, timeout=5)
+        self.assertFalse(fresh["deviceBound"])
+        self.assertEqual(fresh["token"], "legacy-access")
+        self.assertRegex(fresh["device_id"], r"^[1-9][0-9]{14}$")
+        self.assertRegex(fresh["machine_id"], r"^[0-9a-f]{64}$")
+        self.assertIn("BEGIN EC PRIVATE KEY", fresh["privateKeyPEM"])
+        self.assertIn("BEGIN PUBLIC KEY", fresh["publicKeyPEM"])
+
+    def test_account_persists_device_binding_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = A.Account({"uid": "1000000000000001", "realm": "cn", "token": "old",
+                             "refresh_token": "old-refresh"}, directory=tmp)
+            acc.save()
+            norm = A.normalize_refresh_result({"token": "new", "refresh_token": "new-refresh",
+                                               "device_id": "123456789012345",
+                                               "machine_id": "c" * 64,
+                                               "privateKeyPEM": "priv", "publicKeyPEM": "pub",
+                                               "deviceBound": True, "deviceProofUsed": True})
+            acc.apply_refresh_result(norm)
+            with open(acc.path, encoding="utf-8") as fh:
+                reloaded = A.Account(json.load(fh), directory=tmp)
+            self.assertEqual(reloaded.token, "new")
+            self.assertEqual(reloaded.extra["device_id"], "123456789012345")
+            self.assertEqual(reloaded.extra["machine_id"], "c" * 64)
+            self.assertEqual(reloaded.extra["privateKeyPEM"], "priv")
+            self.assertEqual(reloaded.extra["publicKeyPEM"], "pub")
+            self.assertTrue(reloaded.extra["deviceBound"])
+            self.assertTrue(reloaded.extra["deviceProofUsed"])
+
+
+class Issue28CreditDetailTests(unittest.TestCase):
+    def test_credit_snapshot_and_pack_classification(self):
+        snap = A.credit_snapshot(_entitlement())
+        self.assertEqual(snap["unit"], "credit")
+        self.assertAlmostEqual(snap["remain"], 581.96, places=2)
+        self.assertAlmostEqual(snap["limit"], 850.0, places=2)
+        self.assertAlmostEqual(snap["used"], 268.04, places=2)
+        self.assertEqual(len(snap["packs"]), 3)  # non-credit plan row omitted
+        active = [p for p in snap["packs"] if p["active"]]
+        self.assertEqual(len(active), 2)  # exhausted pack is inactive
+        self.assertEqual(snap["packs"][0]["kind"], "pack")
+        self.assertEqual(snap["packs"][0]["name"], "每月登录赠送")
+        self.assertEqual(snap["packs"][2]["status"], "exhausted")
+        self.assertAlmostEqual(sum(p["remain"] for p in snap["composition"]), 331.96, places=2)
+
+    def test_credits_grants_and_usage_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = A.Account({"uid": "fixture-credit", "realm": "cn", "token": "tok",
+                             "entitlement": _entitlement()}, directory=tmp)
+            acc.usage_updated_at = int(time.time())
+            class Pool:
+                accounts = [acc]
+                def get(self, uid):
+                    return acc if uid == acc.uid else None
+            with mock.patch.object(P, "POOL", Pool()), \
+                    mock.patch.object(P, "USAGE_DIR", tmp), \
+                    mock.patch.object(P, "account_label", return_value="Fixture"):
+                grants = P.credits_grants()
+                self.assertEqual(grants["count"], 3)
+                self.assertEqual(grants["summary"]["active"], 2)
+                self.assertAlmostEqual(grants["summary"]["remain"], 331.96, places=2)
+                # Record two official balance deltas.
+                old = P.account_credit_view(acc)
+                P._record_credit_history(acc, old["used"], {"used": old["used"] + 12.5,
+                                                             "unit": "credit"}, old["updated_at"])
+                P._record_credit_history(acc, old["used"], {"used": old["used"] + 12.5,
+                                                             "unit": "credit"}, old["updated_at"])
+                P._record_credit_history(acc, 500, {"used": 100, "unit": "credit"}, old["updated_at"])
+                usage = P.credits_usage_summary()
+                self.assertEqual(len(usage["daily"]), 1)
+                self.assertAlmostEqual(usage["daily"][0]["value"], 25.0, places=2)
+                self.assertAlmostEqual(usage["total"], 268.04, places=2)
+                self.assertEqual(usage["accounts"][0]["nickname"], "Fixture")
+
+    def test_usd_entitlement_pack_is_marked_usd(self):
+        ent = {"realm": "intl", "ent_usage": {
+            "is_dollar_usage_billing": True,
+            "user_entitlement_pack_list": [
+                {"display_desc": "Free plan", "expire_time": int(time.time()) + 86400,
+                 "entitlement_base_info": {"quota": {"basic_usage_limit": 1}},
+                 "usage": {"basic_usage_amount": 0.25}}]}}
+        snap = A.credit_snapshot(ent)
+        self.assertEqual(snap["unit"], "usd")
+        self.assertAlmostEqual(snap["remain"], 0.75, places=2)
+        self.assertAlmostEqual(snap["used"], 0.25, places=2)
+
+
+class Issue20V5Tests(unittest.TestCase):
+    def test_v5_models_route_and_catalog_marks_available(self):
+        self.assertEqual(P._routed_solo_key("minimax-m4"), "minimax-m4")
+        self.assertEqual(P._routed_solo_key("MiniMax-M4"), "minimax-m4")
+        self.assertTrue(P._v5_enabled("minimax-m4"))
+        self.assertTrue(P._v5_enabled("glm-5.4"))
+        self.assertFalse(P._v5_enabled("glm-5.3"))
+        import trae_catalog as cat
+        merged = cat._merge_dynamic("cn", [{"name": "minimax-m4", "status": True,
+                                            "selectable": True, "display_name": "MiniMax-M4"}],
+                                    "remote_models")
+        row = next(x for x in merged if x["upstream_key"] == "minimax-m4")
+        self.assertTrue(row["available"])
+        self.assertFalse(row["catalog_only"])
+        self.assertEqual(row["solo_transport"], "v5")
+        self.assertTrue(row["transport_known"])
+
+    def test_v5_usage_parsing_keeps_cache_aliases(self):
+        usage, cached, reasoning = V._parse_token_usage_event({
+            "prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110,
+            "cache_read_input_tokens": 0, "prompt_tokens_details": {"cached_tokens": 64},
+            "reasoning_tokens": 5})
+        self.assertEqual(cached, 64)
+        self.assertEqual(reasoning, 5)
+        self.assertEqual(usage["prompt_tokens"], 100)
+
+    def test_buffered_v5_chat_collects_text_and_usage(self):
+        class Resp:
+            def __init__(self):
+                self.closed = False
+
+            def __iter__(self):
+                for line in (
+                        b'event: output_text_delta\n',
+                        b'data: {"delta":"hello v5"}\n',
+                        b'\n',
+                        b'event: token_usage\n',
+                        b'data: {"prompt_tokens":12,"completion_tokens":3,"total_tokens":15,"cache_read_input_tokens":8}\n',
+                        b'\n',
+                        b'event: turn_completion\n',
+                        b'data: {"finish_reason":"stop"}\n',
+                        b'\n'):
+                    yield line
+
+            def close(self):
+                self.closed = True
+
+        resp = Resp()
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = A.Account({"uid": "fixture-v5", "realm": "cn", "token": "tok"}, directory=tmp)
+            with mock.patch.object(P, "_open_v5_chat", return_value=resp) as opened:
+                result = P._trae_v5_chat(acc, {"model": "minimax-m4",
+                                               "messages": [{"role": "user", "content": "hi"}]},
+                                         "minimax-m4")
+        self.assertEqual(result["content"], "hello v5")
+        self.assertEqual(result["finish_reason"], "stop")
+        self.assertEqual(result["usage"]["prompt_tokens_details"]["cached_tokens"], 8)
+        self.assertTrue(resp.closed)
+        self.assertTrue(opened.called)
+
+
+class ContextReserveTests(unittest.TestCase):
+    def test_native_clamps_reserve_but_legacy_rejects(self):
+        payload = {"model": "deepseek-v4.1-flash-1214", "max_tokens": 32768,
+                   "messages": [{"role": "user", "content": "x" * 1000}]}
+        with mock.patch.object(P, "catalog_meta_for", return_value={}), \
+                mock.patch.object(P.trae_settings, "model_context_tokens", return_value=1000):
+            estimate = P.estimate_context_tokens({"messages": payload["messages"]})
+            self.assertLess(estimate, 1000)
+            with self.assertRaises(P.UpstreamStatus) as strict:
+                P.enforce_model_context(payload, "deepseek-v4.1-flash-1214", "cn")
+            self.assertEqual(strict.exception.status, 400)
+            P.enforce_model_context(payload, "deepseek-v4.1-flash-1214", "cn", clamp_reserve=True)
+            self.assertEqual(payload["max_tokens"], 1000 - estimate)
+            self.assertLessEqual(P.estimate_context_tokens({"messages": payload["messages"]})
+                                 + P.estimate_request_tokens(payload), 1000)
+
+    def test_native_still_rejects_prompt_over_budget(self):
+        payload = {"model": "deepseek-v4.1-flash-1214", "max_tokens": 32768,
+                   "messages": [{"role": "user", "content": "x" * 10000}]}
+        with mock.patch.object(P, "catalog_meta_for", return_value={}), \
+                mock.patch.object(P.trae_settings, "model_context_tokens", return_value=1000):
+            with self.assertRaises(P.UpstreamStatus) as strict:
+                P.enforce_model_context(payload, "deepseek-v4.1-flash-1214", "cn", clamp_reserve=True)
+            self.assertEqual(strict.exception.status, 400)
+            self.assertIn("No messages were truncated", strict.exception.detail)
+
+    def test_inline_base64_image_does_not_inflate_token_estimate(self):
+        b64 = "A" * 400000
+        payload = {"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "describe this screenshot"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64}},
+        ]}]}
+        est = P.estimate_context_tokens(payload)
+        self.assertLess(est, 2000)
+        self.assertGreaterEqual(est, 1200)
+
+    def test_ascii_estimate_uses_quarter_token_per_char(self):
+        est = P.estimate_context_tokens({"messages": [{"role": "user", "content": "x" * 100000}]})
+        self.assertGreaterEqual(est, 25000)
+        self.assertLess(est, 26000)
+
+
+if __name__ == "__main__":
+    unittest.main()

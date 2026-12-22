@@ -554,8 +554,10 @@ class OAuthManager:
         verifier = _b64url(secrets.token_bytes(32))
         challenge = _b64url(hashlib.sha256(verifier.encode("ascii")).digest())
         _scalar, private_pem, public_pem, _point = generate_device_key()
-        machine_id = secrets.token_hex(16)
-        digits = 16 if realm == "cn" else 19
+        # Issue #37: CN chat requires 15-digit device id + 64-hex machine id;
+        # INTL keeps 19 digits + 32-hex machine id.
+        machine_id = secrets.token_hex(32 if realm == "cn" else 16)
+        digits = 15 if realm == "cn" else 19
         device_id = str(secrets.randbelow(9) + 1) + "".join(
             str(secrets.randbelow(10)) for _ in range(digits - 1))
         app_version = APP_VERSIONS[realm]
@@ -1110,6 +1112,7 @@ class OAuthManager:
                 "device_id": session.device_id,
                 "machine_id": session.machine_id,
                 "privateKeyPEM": session.private_key_pem,
+                "publicKeyPEM": session.public_key_pem,
                 "deviceInfo": dict(session.device_info),
             },
         }

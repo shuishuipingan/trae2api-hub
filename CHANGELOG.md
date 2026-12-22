@@ -1,3 +1,35 @@
+## [1.14.0] - 2026-12-22
+
+### 修复与新增
+
+- **#38 4008 配额耗尽同请求换号与余额隔离**：
+  - 会话粘性或轮转选中的账号在上游返回 `4008`（或 HTTP 429 quota）且尚未向客户端输出任何字节时，立即解绑会话亲和、记录 `quota_refused_at` 并冷却该账号（默认 1800s），在**同一次请求内**排除已失败账号并换号重试；全池均返回 `4008` 时才向客户端返回 HTTP 429 `quota_exceeded`。
+  - `Account.ready()` 在 `quota_refused_at >= usage_updated_at` 或剩余积分 `<= TRAE_LOW_CREDIT_FLOOR`（默认 `0`）时跳过该账号，避免冷却到期后 0 分号再次被选回；`status()` 新增 `exhausted`。刷新拿到新鲜官方权益快照后自动解除 `quota_refused_at`。
+  - `account_refreshable` 不再因 `ready() == False` 过滤掉 4008/冷却账号，确保耗尽号仍可手动或自动刷新余额。
+- **#37 / #34 CN 设备绑定 JWT 换票（解决 4011）**：
+  - `trae_client.py` 接入 `POST /trae/api/v3/oauth/ExchangeToken` + ECDSA P-256 `DeviceProof`（DER 签名 base64，`\n` 连接 6 段消息），优先按 `en1oxy7wnw8j9n`（SOLO_PC）与 `ono9krqynydwx5`（IDE_PC）尝试绑定；桌面导入账号优先复用本机 `Trae CN` 客户端的 `icube-dc:<holderId>` 私钥与 `telemetry.machineId`；失败时回落旧换票接口并保留生成的设备材料。
+  - `trae_fingerprint.py` 新增 `cn_chat_device()`，统一将 CN 请求头归一化为 **15 位数字 `device_id` + 64 位 hex `machine_id`**（`trae_client.py`、`trae_proxy.py`、`trae_agent_v3.py`、`trae_oauth.py`、`trae_v5.py` 共用）。
+  - `trae_accounts.py` 持久化 `device_id` / `machine_id` / `privateKeyPEM` / `publicKeyPEM` / `deviceBound` / `deviceProofUsed` 等字段。
+- **#28 积分明细列表与余额变更历史**：
+  - `trae_accounts.py` 新增 `credit_packs()` / `credit_snapshot()`，兼容 CN credits 与 INTL USD 双口径，解析 `user_entitlement_pack_list` 的总额、已用、剩余、状态（有效/已用完/已过期）与构成。
+  - `trae_proxy.py` 接入 `GET /accounts/credits/grants` 与 `GET /accounts/credits/usage` 真实数据；刷新积分时记录官方 `used` 正增量到 `usage/credit-history.jsonl` 生成日消耗趋势，累计消耗取官方 `usage_summary.consumed_amount`。
+  - `dashboard.html` 账号行新增「明细」弹窗，展示剩余/累计消耗/累计发放/最近将过期 4 卡片、利用率条、权益包筛选/搜索/排序与手动刷新。
+- **#20 接入 v5 / harness 推理通道**：
+  - 新增 `trae_v5.py`，支持 `minimax-m4`、`minimax-m3.1-flash`、`qwen-3.6-plus`、`glm-5.4` 等 10 个新模型（`/v1/chat/completions`、`/v1/agent/chat`、`/v1/responses`、`/v1/messages` 均打通；可用 `TRAE_V5_DISABLE=1` 关闭）。
+  - `trae_catalog.py` 将 v5 模型标记为 `available=true`、`catalog_only=false`、`solo_transport="v5"`；受套餐限制的模型由上游返回对应权限错误（如 Free 套餐下返回 `1005 plan:5`）。
+- **面板实时自动刷新积分**：
+  - 推理成功写账后按账号防抖后台刷新官方余额（`TRAE_CREDITS_AUTO_REFRESH` 默认 `1`，`TRAE_CREDITS_REFRESH_DELAY=1.2s`，`TRAE_CREDITS_REFRESH_MIN_INTERVAL=8s`）。
+  - `dashboard.html` 账号列表轮询间隔调整为 **5s**，打开/刷新页面或余额超过 15s 未更新时自动调用 `/accounts/credits`；切回标签页/窗口聚焦立即刷新；积分明细弹窗打开时同步实时更新。
+- **修复本地上下文预算误拦（975503 + 32768 > 1000000）**：
+  - `estimate_context_tokens()` 将内联 `data:image/...;base64,...` 按固定 `1200` tokens 估算（不再把 base64 字符串当作数十万文本 token），并将非 CJK 字符估算系数从 `0.3` 调整为 `0.25`（~4 chars/token，贴近实测 `prompt_tokens`）。
+  - `agent-v3` / `v5` 原生通道下，当估算 prompt 小于预算而客户端 `max_tokens` 输出预留使总和超出时，自动将预留夹紧到剩余预算（`clamp_reserve=True`）而非直接 400 中断；传统 SOLO/raw 通道仍保持严格拒绝语义。
+
+### 验证
+
+- 新增 `test_issue_fixes.py`（20 项）：覆盖 #38 换号/隔离/低额门槛、#37 设备号归一化与 P-256 `DeviceProof` 验签/持久化、#28 双口径积分包与变更历史、#20 v5 路由/目录/SSE 汇总、本地上下文预留夹紧与 base64 图片估算。
+- 更新 `test_issue_risk.py`（4008 换号语义；Anthropic 流式响应头发出后保持不重开）、`_test_issue_usage.py`（适配 `_handle_agent_solo_attempt`）。
+- 本地全量回归：核心 253、单元 393、用量 64、HTTP 115、SOLO 52、打包 67（跳过 5）、面板 57/29 全部通过。
+
 ## [1.13.1] - 2026-12-22
 
 ### 修复：缓存命中与积分消耗审计
