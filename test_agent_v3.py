@@ -114,7 +114,8 @@ class FlattenAndBodyTests(unittest.TestCase):
         self.assertEqual(uploaded, [])
         prompt = json.loads(body["render_context"]["variables"])["input"]
         self.assertIn(V.HISTORICAL_IMAGE_PLACEHOLDER, prompt)
-        self.assertIn("User: new text only", prompt)
+        self.assertEqual(json.loads(prompt.rsplit("\n", 1)[1]),
+                         {"role": "user", "content": "new text only"})
         self.assertNotIn("[Image #", prompt)
         self.assertEqual([m["type"] for m in body["user_input"]["messages"]], ["text"])
         self.assertNotIn("image_id", body["user_input"]["messages"][0])
