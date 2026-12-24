@@ -930,20 +930,20 @@ def flatten_messages(messages, *, image_limit=None, image_total_limit=None):
     return "\n\n".join(blocks), collected["images"], "\n\n".join(system_texts)
 
 
-def _tool_specs(payload):
+def _selected_client_tools(payload):
     tools = payload.get("tools")
     choice = payload.get("tool_choice")
     choice_name = None
     if isinstance(choice, str):
         low = choice.strip().lower()
         if low == "none":
-            return [], {}, []
+            return
         if low not in ("", "auto", "required", "any"):
             choice_name = choice.strip()
     elif isinstance(choice, dict):
         fn = choice.get("function") if isinstance(choice.get("function"), dict) else choice
         choice_name = str(fn.get("name") or "").strip() or None
-    specs, names, seen = [], [], set()
+    seen = set()
     if isinstance(tools, list):
         for tool in tools:
             if not isinstance(tool, dict):
@@ -952,22 +952,33 @@ def _tool_specs(payload):
             name = str(fn.get("name") or "").strip()
             if not name or name in seen or (choice_name and name != choice_name):
                 continue
-            desc = str(fn.get("description") or "")
-            params = fn.get("parameters")
-            if params is None:
-                params = {"type": "object", "properties": {}}
-            if isinstance(params, str):
-                try:
-                    json.loads(params)
-                    schema = params
-                except Exception:                      # noqa: BLE001
-                    schema = json.dumps({"type": "object", "properties": {}})
-            else:
-                schema = json.dumps(params, ensure_ascii=False)
-            specs.append({"name": name, "full_label": "client_" + name,
-                          "description": desc, "input_schema": schema})
-            names.append(name)
             seen.add(name)
+            yield name, fn
+
+
+def client_tool_names(payload):
+    """The client tool names advertised upstream after applying tool_choice."""
+    return {name for name, _ in _selected_client_tools(payload)}
+
+
+def _tool_specs(payload):
+    specs, names = [], []
+    for name, fn in _selected_client_tools(payload):
+        desc = str(fn.get("description") or "")
+        params = fn.get("parameters")
+        if params is None:
+            params = {"type": "object", "properties": {}}
+        if isinstance(params, str):
+            try:
+                json.loads(params)
+                schema = params
+            except Exception:                          # noqa: BLE001
+                schema = json.dumps({"type": "object", "properties": {}})
+        else:
+            schema = json.dumps(params, ensure_ascii=False)
+        specs.append({"name": name, "full_label": "client_" + name,
+                      "description": desc, "input_schema": schema})
+        names.append(name)
     if not specs:
         return [], {}, []
     return ([{"server_name": "client", "defer_loading_server_name": "client",
@@ -1371,8 +1382,9 @@ def iter_deltas(resp, allowed_names=None):
     """Yield (delta, finish_reason, usage) from a create_agent_task SSE stream.
 
     delta keys mirror the SOLO generator: content / reasoning_content / tool_calls.
+    Only advertise calls to tools offered by the client for this request.
     """
-    allowed = set(allowed_names) if allowed_names else None
+    allowed = set(allowed_names or ())
     has_text = False
     tool_slots = {}   # toolcall_id -> {id, agent_run_id, name, fragments}
     tool_order = []
@@ -1546,13 +1558,13 @@ def iter_deltas(resp, allowed_names=None):
         # task_created / model_config / agent_status / context_usage / history /
         # metadata / timing_cost / progress_notice: bookkeeping only.
     calls = []
-    for idx, key in enumerate(tool_order):
+    for key in tool_order:
         slot = tool_slots[key]
         raw_args = _merge_tool_args(slot["fragments"])
         name, args = _unwrap_tool_call(slot["name"], raw_args, allowed)
-        if not name:
+        if name not in allowed:
             continue
-        calls.append({"index": idx, "id": slot["id"] or ("call_" + uuid.uuid4().hex[:24]),
+        calls.append({"index": len(calls), "id": slot["id"] or ("call_" + uuid.uuid4().hex[:24]),
                       "type": "function",
                       "function": {"name": name,
                                    "arguments": json.dumps(args, ensure_ascii=False)}})
@@ -1576,10 +1588,12 @@ def iter_deltas(resp, allowed_names=None):
     if not saw_turn_completion:
         raise AgentV3EmptyResponse("agent-v3 stream ended before turn_completion")
     if not has_text:
+        if tool_order:
+            raise AgentV3EmptyResponse("agent-v3 returned no allowed tool calls or visible content")
         if task_completion is False:
             raise AgentV3EmptyResponse("agent-v3 turn ended with task_completion=false and no content")
         raise AgentV3EmptyResponse("agent-v3 returned empty content")
-    if finish_reason is None:
+    if finish_reason in (None, "tool_calls"):
         finish_reason = "stop"
     yield {}, finish_reason, None
     if usage is not None:

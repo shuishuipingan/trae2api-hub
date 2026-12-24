@@ -381,7 +381,7 @@ def _trae_agent_v3_chat_once(account, payload, model_key, timeout=180,
             raise UpstreamStatus(code, detail or ("agent-v3 HTTP %s" % code)) from exc
         raise RuntimeError("agent-v3 HTTP %s: %s" % (code, detail[:800])) from exc
     text, reasoning, calls, usage, finish = [], [], [], None, "stop"
-    allowed_names = _tool_names_from_payload(payload)
+    allowed_names = trae_agent_v3.client_tool_names(payload)
     try:
         for delta, reason, counts in _agent_v3_delta_stream(resp, allowed_names=allowed_names):
             if delta:
@@ -9267,8 +9267,9 @@ def iter_inner_sse(resp, holder=None, allowed_names=None):
                 raise UpstreamStatus(502, "v5 stream interrupted: %s" % exc) from exc
             return
         if _agent_v3_enabled(holder.get("solo_model")):
+            agent_tools = holder.get("agent_v3_tool_names", allowed)
             try:
-                for delta, finish, usage in _agent_v3_delta_stream(resp, allowed_names=allowed):
+                for delta, finish, usage in _agent_v3_delta_stream(resp, allowed_names=agent_tools):
                     if usage is not None:
                         usage = trae_usage_to_openai(usage)
                         holder["usage"] = usage
@@ -12207,7 +12208,8 @@ class Handler(BaseHTTPRequestHandler):
                              fp=prompt_fingerprint(payload.get("messages")),
                              request_id=request_id, **extra)
 
-            frames = iter_inner_sse(upstream, holder=holder)
+            agent_tools = trae_agent_v3.client_tool_names(payload) if use_agent_v3 else None
+            frames = iter_inner_sse(upstream, holder=holder, allowed_names=agent_tools)
             _conv_retried = False
             try:
                 # No SSE headers before the first upstream chunk: a first-frame
@@ -12249,7 +12251,7 @@ class Handler(BaseHTTPRequestHandler):
                                   "account": account,
                                   "agent_v3_effort": (body_obj or {}).get(
                                       "reasoning_effort_level")}
-                        frames = iter_inner_sse(upstream, holder=holder)
+                        frames = iter_inner_sse(upstream, holder=holder, allowed_names=agent_tools)
                         first = next(frames)
                     except StopIteration:
                         upstream.close()
@@ -12978,6 +12980,8 @@ class Handler(BaseHTTPRequestHandler):
                 solo_key = None
             if solo_key:
                 holder["solo_model"] = solo_key
+                if _agent_v3_enabled(solo_key):
+                    holder["agent_v3_tool_names"] = trae_agent_v3.client_tool_names(chat_req)
             opener = partial(open_upstream, solo_model=solo_key) if solo_key else open_upstream
             upstream, account, _ = opener(
                 chat_req, session_key=session_key, target_realm=req_realm,
@@ -13155,6 +13159,8 @@ class Handler(BaseHTTPRequestHandler):
                               allowed_names=_tool_names_from_payload(chat_req))
                 normalize_tools(chat_req)
                 holder["solo_model"] = solo_key
+                if _agent_v3_enabled(solo_key):
+                    holder["agent_v3_tool_names"] = trae_agent_v3.client_tool_names(chat_req)
                 opener = partial(open_upstream, solo_model=solo_key)
             upstream, account, _ = opener(
                 chat_req, session_key=session_key, target_realm=req_realm,

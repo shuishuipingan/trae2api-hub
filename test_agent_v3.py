@@ -489,7 +489,7 @@ class DeltaParserTests(unittest.TestCase):
                                                     "args": "+1\"}"})}),
             ("turn_completion", {"task_completion": True}),
         ]
-        deltas = list(V.iter_deltas(self.make_stream(events)))
+        deltas = list(V.iter_deltas(self.make_stream(events), allowed_names={"weather", "calc"}))
         call_deltas = [d for d, _r, _u in deltas if d and d.get("tool_calls")]
         self.assertEqual(len(call_deltas), 1)
         calls = call_deltas[0]["tool_calls"]
@@ -503,6 +503,8 @@ class DeltaParserTests(unittest.TestCase):
 
     def test_native_tool_call_and_parallel_order(self):
         events = [
+            ("tool_call", {"toolcall_id": "skip", "tool_name": "unlisted_probe",
+                           "arguments": {}}),
             ("tool_call", {"toolcall_id": "c1", "tool_name": "web_search",
                            "arguments": {"query": "x"}}),
             ("tool_call", {"toolcall_id": "c2", "tool_name": "run_mcp",
@@ -511,9 +513,10 @@ class DeltaParserTests(unittest.TestCase):
             ("token_usage", {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}),
             ("turn_completion", {"task_completion": True}),
         ]
-        deltas = list(V.iter_deltas(self.make_stream(events)))
+        deltas = list(V.iter_deltas(self.make_stream(events), allowed_names={"web_search", "weather"}))
         calls = next(d for d, _r, _u in deltas if d and d.get("tool_calls"))["tool_calls"]
         self.assertEqual([c["function"]["name"] for c in calls], ["web_search", "weather"])
+        self.assertEqual([c["index"] for c in calls], [0, 1])
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"query": "x"})
         self.assertEqual(json.loads(calls[1]["function"]["arguments"]), {"city": "Tokyo"})
         usage = [u for _d, _r, u in deltas if u][0]
@@ -531,6 +534,26 @@ class DeltaParserTests(unittest.TestCase):
         calls = next(d for d, _r, _u in deltas if d and d.get("tool_calls"))["tool_calls"]
         self.assertEqual(calls[0]["function"]["name"], "weather")
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"city": "Rome"})
+
+    def test_unlisted_tool_does_not_leave_a_tool_calls_finish(self):
+        events = [
+            ("thought", {"reasoning_content": "reasoning is separate"}),
+            ("thought", {"thought": "visible text"}),
+            ("tool_call", {"toolcall_id": "c1", "tool_name": "unlisted_probe", "arguments": {}}),
+            ("turn_completion", {"task_completion": True, "finish_reason": "tool_use"}),
+        ]
+        result = V.collect_chat(self.make_stream(events), allowed_names=set())
+        self.assertEqual(result["tool_calls"], [])
+        self.assertEqual(result["finish_reason"], "stop")
+        self.assertEqual(result["content"], "visible text")
+
+    def test_unlisted_tool_without_visible_output_is_not_an_empty_success(self):
+        events = [
+            ("tool_call", {"toolcall_id": "c1", "tool_name": "unlisted_probe", "arguments": {}}),
+            ("turn_completion", {"task_completion": True, "finish_reason": "tool_use"}),
+        ]
+        with self.assertRaises(V.AgentV3EmptyResponse):
+            V.collect_chat(self.make_stream(events), allowed_names={"lookup_probe"})
 
     def test_error_event_and_silent_empty_completion(self):
         stream = self.make_stream([("error", {"code": 4026, "message": "context too long"})])

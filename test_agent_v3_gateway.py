@@ -80,7 +80,8 @@ class StreamAdapterTests(unittest.TestCase):
             ("turn_completion", {"task_completion": True}),
         ])
         holder = {"solo_model": MODEL, "requested_model": ALIAS}
-        obj = P.aggregate_stream(resp, ALIAS, None, holder=holder)
+        obj = P.aggregate_stream(resp, ALIAS, None, holder=holder,
+                                 allowed_names={"weather", "web_search"})
         message = obj["choices"][0]["message"]
         self.assertEqual(obj["choices"][0]["finish_reason"], "tool_calls")
         self.assertEqual([c["function"]["name"] for c in message["tool_calls"]],
@@ -139,12 +140,14 @@ class ChatAdapterTests(unittest.TestCase):
                 mock.patch.object(P.trae_agent_v3, "open_task", side_effect=opener) as op:
             result = P.trae_solo_chat(self.account(), {
                 "model": ALIAS, "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {"name": "ping"}}],
                 "reasoning_effort": "max"})
         op.assert_called_once()
         body = captured["body"]
         self.assertEqual(body["agent_type"], "solo_agent")
         self.assertEqual(body["config_name"], MODEL)
         self.assertEqual(body["model_name"], MODEL)
+        self.assertEqual(body["mcp_tool_name"], {"client": ["ping"]})
         self.assertEqual(body["reasoning_effort_level"], "extra_high")
         self.assertEqual(body["extra"]["auth_token"], "tok-1214")
         self.assertEqual(captured["acc"]["uid"], "acct-1214")
@@ -288,7 +291,7 @@ class HTTPAgentV3Tests(unittest.TestCase):
                                        enabled=True, note_success=lambda model=None: None)
         self.usage_calls = []
 
-    def request(self, stream):
+    def request(self, stream, path="/v1/chat/completions", **extra):
         import http.client
         import threading
         from http.server import ThreadingHTTPServer
@@ -303,9 +306,15 @@ class HTTPAgentV3Tests(unittest.TestCase):
         try:
             conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
             try:
-                body = json.dumps({"model": "DeepSeek-V4.1-Flash-1214", "stream": stream,
-                                   "messages": [{"role": "user", "content": "hi"}]})
-                conn.request("POST", "/v1/chat/completions", body,
+                payload = {"model": ALIAS, "stream": stream}
+                if path == "/v1/responses":
+                    payload["input"] = "hi"
+                else:
+                    payload["messages"] = [{"role": "user", "content": "hi"}]
+                if path == "/v1/messages":
+                    payload["max_tokens"] = 32
+                payload.update(extra)
+                conn.request("POST", path, json.dumps(payload),
                              {"Content-Type": "application/json"})
                 resp = conn.getresponse()
                 return resp.status, resp.read().decode("utf-8")
@@ -371,6 +380,55 @@ class HTTPAgentV3Tests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+    def test_http_agent_v3_only_exposes_client_tools(self):
+        schema = {"type": "object", "properties": {}}
+        fn = {"name": "lookup_probe", "description": "Test tool", "parameters": schema}
+        events = [
+            ("thought", {"thought": "Visible reply"}),
+            ("tool_call", {"toolcall_id": "fixture_hidden", "tool_name": "unlisted_probe",
+                           "arguments": {}}),
+            ("tool_call", {"toolcall_id": "fixture_client", "tool_name": "run_mcp",
+                           "arguments": {"server_name": "client", "tool_name": "client_lookup_probe",
+                                         "args": {}}}),
+            ("turn_completion", {"task_completion": True, "finish_reason": "tool_use"}),
+        ]
+        pool = SimpleNamespace(pick=lambda **kw: self.account, pick_for_session=lambda **kw: self.account,
+                               guard=lambda *a, **k: (True, "", ""), count_ready=lambda *a, **k: 1)
+        cases = [
+            ("/v1/chat/completions", {"type": "function", "function": fn}),
+            ("/v1/messages", {"name": fn["name"], "description": fn["description"],
+                              "input_schema": schema}),
+            ("/v1/responses", {"type": "function", **fn}),
+        ]
+        with mock.patch.multiple(P, auth_required=lambda: False, identify_key=lambda _k: None,
+                                 API_KEY=None, POOL=pool, record_usage=mock.Mock(),
+                                 record_error=mock.Mock()), \
+             mock.patch.object(P.Handler, "_model_precheck", return_value=None), \
+             mock.patch.object(P.Handler, "_effective_realm", return_value="cn"), \
+             mock.patch.object(P.Handler, "_key_id_for_usage", return_value=None), \
+             mock.patch.object(P, "_realm_ready_total", return_value=1), \
+             mock.patch.object(P.trae_accounts, "ensure_personal_account"), \
+             mock.patch.object(P.trae_agent_v3, "open_task", side_effect=lambda *a, **k: sse(events)):
+            for path, tool in cases:
+                for stream in (True, False):
+                    requests = [({"tools": [tool]}, True), ({}, False)]
+                    if path == "/v1/chat/completions":
+                        requests.append(({"tools": [tool], "tool_choice": "none"}, False))
+                        requests.append(({
+                            "tools": [tool, {"type": "function", "function": {
+                                **fn, "name": "unlisted_probe"}}],
+                            "tool_choice": {"type": "function", "function": {"name": fn["name"]}},
+                        }, True))
+                    for extra, expect_tool in requests:
+                        with self.subTest(path=path, stream=stream, expect_tool=expect_tool,
+                                          tool_choice=extra.get("tool_choice")):
+                            status, body = self.request(stream, path, **extra)
+                            self.assertEqual(status, 200, body)
+                            self.assertIn("Visible reply", body)
+                            self.assertNotIn('"client_lookup_probe"', body)
+                            self.assertNotIn('"unlisted_probe"', body)
+                            self.assertEqual('"lookup_probe"' in body, expect_tool)
 
     def test_http_stream_and_nonstream_agent_v3(self):
         merged = [("task_created", {"task_id": "t"}),
