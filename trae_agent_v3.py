@@ -824,13 +824,17 @@ def _render_message_parts(content, *, current, image_limit, image_remaining,
         text = _part_text(part)
         if text:
             pieces.append(text)
-    return "\n".join(pieces).strip(), image_remaining
+    return "\n".join(pieces), image_remaining
 
 
 def flatten_messages(messages, *, image_limit=None, image_total_limit=None):
-    """Flatten OpenAI messages for agent-v3.
+    """Serialize OpenAI messages into agent-v3's text input.
 
     Returns (prompt_text, current_images, system_prompt).
+
+    Agent-v3 receives a single text input, not Chat-style messages. Keep the
+    transcript as JSON Lines so each role, call ID and multiline result stays
+    in its own record. A final tool result continues the active user task.
 
     Only the trailing contiguous run of role=user messages at the very end of
     the conversation is the current turn.  Images inside that run are parsed,
@@ -859,75 +863,49 @@ def flatten_messages(messages, *, image_limit=None, image_total_limit=None):
                     turn_start -= 1
                 else:
                     break
-    # Find tool-call names for readable tool results.
-    call_names = {}
-    for msg in messages:
-        if not isinstance(msg, dict):
-            continue
-        for call in msg.get("tool_calls") or []:
-            if not isinstance(call, dict):
-                continue
-            fn = call.get("function") if isinstance(call.get("function"), dict) else {}
-            if call.get("id") and fn.get("name"):
-                call_names[str(call["id"])] = str(fn["name"])
     collected = {"images": []}
     remaining = image_total_limit
-    blocks, system_texts = [], []
-    seen_non_system = False
+    records, system_texts = [], []
+    last_role = None
     for idx, msg in enumerate(messages):
         if not isinstance(msg, dict):
             continue
         role = str(msg.get("role") or "user").strip().lower()
-        content = msg.get("content")
+        text, remaining = _render_message_parts(
+            msg.get("content"), current=role == "user" and idx >= turn_start,
+            image_limit=image_limit, image_remaining=remaining, collected=collected)
         if _is_system_role(role):
-            text, _ = _render_message_parts(content, current=False,
-                                            image_limit=image_limit,
-                                            image_remaining=remaining, collected=collected)
+            text = text.strip()
             if text:
                 system_texts.append(text)
             continue
-        seen_non_system = True
-        is_current = turn_start <= idx < len(messages)
-        if role == "user":
-            text, remaining = _render_message_parts(
-                content, current=is_current, image_limit=image_limit,
-                image_remaining=remaining, collected=collected)
-            blocks.append("User: " + text)
-        elif role == "assistant":
-            text, _ = _render_message_parts(content, current=False,
-                                            image_limit=image_limit,
-                                            image_remaining=remaining, collected=collected)
-            out = "Assistant: " + text if text else "Assistant:"
+        record = {"role": role, "content": text}
+        if role == "assistant":
+            calls = []
             for call in msg.get("tool_calls") or []:
                 if not isinstance(call, dict):
                     continue
                 fn = call.get("function") if isinstance(call.get("function"), dict) else {}
-                name = str(fn.get("name") or call.get("name") or "").strip()
                 args = fn.get("arguments")
-                if isinstance(args, (dict, list)):
-                    args = json.dumps(args, ensure_ascii=False)
-                args = "" if args is None else str(args)
-                cid = str(call.get("id") or "")
-                out += "\n[Assistant called tool %s (call_id=%s) with arguments: %s]" % (
-                    name, cid, args)
-            blocks.append(out)
+                calls.append({"id": str(call.get("id") or ""),
+                              "name": str(fn.get("name") or call.get("name") or "").strip(),
+                              "arguments": "" if args is None else args})
+            if calls:
+                record["tool_calls"] = calls
         elif role in ("tool", "function"):
-            text, _ = _render_message_parts(content, current=False,
-                                            image_limit=image_limit,
-                                            image_remaining=remaining, collected=collected)
-            cid = str(msg.get("tool_call_id") or "")
-            name = str(msg.get("name") or call_names.get(cid) or "").strip()
-            label = "Tool result (call_id=%s%s)" % (
-                cid, (", name=" + name) if name else "")
-            blocks.append(label + ":\n" + text)
-        else:
-            text, _ = _render_message_parts(content, current=False,
-                                            image_limit=image_limit,
-                                            image_remaining=remaining, collected=collected)
-            blocks.append("%s: %s" % (role or "user", text))
-    if not seen_non_system or not blocks:
+            record["tool_call_id"] = str(msg.get("tool_call_id") or "")
+            if msg.get("name"):
+                record["name"] = str(msg["name"])
+        records.append(json.dumps(record, ensure_ascii=False, separators=(",", ":")))
+        last_role = role
+    if not records:
         raise AgentV3Error("messages must contain a non-system message")
-    return "\n\n".join(blocks), collected["images"], "\n\n".join(system_texts)
+    prompt = "Conversation (oldest first; one JSON message per line):\n" + "\n".join(records)
+    if last_role in ("tool", "function"):
+        # Keep turn-dependent framing after the history for prefix caching.
+        prompt += ("\nContinue the current user task using the tool results above. "
+                   "There is no new user message.")
+    return prompt, collected["images"], "\n\n".join(system_texts)
 
 
 def _tool_specs(payload):

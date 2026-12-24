@@ -316,7 +316,7 @@ class HTTPAgentV3Tests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
-    def test_responses_anthropic_and_agent_endpoints_use_agent_v3(self):
+    def test_tool_continuation_over_agent_v3_endpoints(self):
         events = [("thought", {"reasoning_content": "why"}), ("thought", {"thought": "Hello"}),
                   ("token_usage", {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}),
                   ("turn_completion", {"task_completion": True})]
@@ -345,27 +345,62 @@ class HTTPAgentV3Tests(unittest.TestCase):
                     mock.patch.object(P.trae_accounts, "ensure_personal_account"), \
                     mock.patch.object(P.trae_agent_v3, "open_task",
                                       side_effect=lambda *a, **k: sse(events)) as op:
-                cases = [
-                    ("/v1/responses", {"model": "DeepSeek-V4.1-Flash-1214", "input": "hi"}, "Hello"),
-                    ("/v1/responses", {"model": "DeepSeek-V4.1-Flash-1214", "input": "hi", "stream": True}, "Hello"),
-                    ("/v1/messages", {"model": "DeepSeek-V4.1-Flash-1214", "max_tokens": 32,
-                                      "messages": [{"role": "user", "content": "hi"}]}, "Hello"),
-                    ("/v1/messages", {"model": "DeepSeek-V4.1-Flash-1214", "max_tokens": 32, "stream": True,
-                                      "messages": [{"role": "user", "content": "hi"}]}, "Hello"),
-                    ("/v1/agent/chat", {"model": "DeepSeek-V4.1-Flash-1214",
-                                        "messages": [{"role": "user", "content": "hi"}]}, "Hello"),
+                history = [
+                    {"role": "user", "content": "For now, reply with the old code."},
+                    {"role": "assistant", "content": "OLD"},
+                    {"role": "user", "content": "Use the new record instead. Reply with its code."},
                 ]
-                for path, payload, expected in cases:
-                    conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
-                    try:
-                        conn.request("POST", path, json.dumps(payload), {"Content-Type": "application/json"})
-                        resp = conn.getresponse()
-                        body = resp.read().decode("utf-8")
-                        self.assertEqual(resp.status, 200, (path, body))
-                        self.assertIn(expected, body)
-                    finally:
-                        conn.close()
-                self.assertEqual(op.call_count, len(cases))
+                args = {"record": 2}
+                call = {"name": "lookup", "arguments": json.dumps(args)}
+                result = "record: 2\ncode: BLUE-817"
+                chat = history + [
+                    {"role": "assistant", "tool_calls": [
+                        {"id": "lookup-2", "type": "function", "function": call}]},
+                    {"role": "tool", "tool_call_id": "lookup-2", "content": result},
+                ]
+                responses = history + [
+                    {"type": "function_call", "call_id": "lookup-2", **call},
+                    {"type": "function_call_output", "call_id": "lookup-2", "output": result},
+                ]
+                anthropic = history + [
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "lookup-2", "name": "lookup", "input": args}]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "lookup-2", "content": result}]},
+                ]
+                cases = [
+                    ("/v1/chat/completions", {"messages": chat}, (False, True)),
+                    ("/v1/responses", {"input": responses}, (False, True)),
+                    ("/v1/messages", {"messages": anthropic, "max_tokens": 32}, (False, True)),
+                    ("/v1/agent/chat", {"messages": chat}, (False,)),
+                ]
+                for path, fields, modes in cases:
+                    for stream in modes:
+                        with self.subTest(path=path, stream=stream):
+                            payload = dict(fields, model=ALIAS, stream=stream)
+                            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                            try:
+                                conn.request("POST", path, json.dumps(payload),
+                                             {"Content-Type": "application/json"})
+                                resp = conn.getresponse()
+                                body = resp.read().decode("utf-8")
+                                self.assertEqual(resp.status, 200, body)
+                                self.assertIn("Hello", body)
+                            finally:
+                                conn.close()
+                            sent = json.loads(op.call_args.args[1])
+                            prompt = sent["user_input"]["messages"][0]["text_content"]
+                            self.assertEqual(json.loads(sent["query"])[0]["data"]["content"], prompt)
+                            variables = json.loads(sent["render_context"]["variables"])
+                            self.assertEqual(variables["input"], prompt)
+                            _, *lines, continuation = prompt.split("\n")
+                            rows = [json.loads(line) for line in lines]
+                            self.assertEqual(rows[:3], history)
+                            self.assertEqual(rows[3]["role"], "assistant")
+                            self.assertEqual(rows[3]["tool_calls"], [{"id": "lookup-2", **call}])
+                            self.assertEqual(rows[4:], [chat[-1]])
+                            self.assertIn("Continue the current user task", continuation)
+                self.assertEqual(op.call_count, sum(len(modes) for _, _, modes in cases))
         finally:
             auth.stop()
             server.shutdown()

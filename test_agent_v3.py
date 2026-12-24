@@ -199,6 +199,27 @@ class FlattenAndBodyTests(unittest.TestCase):
         self.assertIn("sunny", prompt)
         self.assertIn(V.HISTORICAL_IMAGE_PLACEHOLDER, prompt)
 
+    def test_parallel_results_keep_order_and_ids_before_next_user_turn(self):
+        messages = [
+            {"role": "user", "content": "Read both records."},
+            {"role": "assistant", "tool_calls": [
+                {"id": cid, "function": {"name": "lookup", "arguments": {"record": cid}}}
+                for cid in ("first", "second")]},
+            {"role": "tool", "tool_call_id": "second", "content": "  second line 1\nsecond line 2\n"},
+            {"role": "tool", "tool_call_id": "first", "content": "first result"},
+        ]
+        prompt, _, _ = V.flatten_messages(messages)
+        transcript, cue = prompt.rsplit("\n", 1)
+        rows = [json.loads(line) for line in transcript.split("\n")[1:]]
+        self.assertEqual([call["id"] for call in rows[1]["tool_calls"]], ["first", "second"])
+        self.assertEqual(rows[2:], messages[2:])
+        self.assertIn("There is no new user message", cue)
+
+        new_user = {"role": "user", "content": "Now compare both."}
+        followup, _, _ = V.flatten_messages(messages + [new_user])
+        self.assertTrue(followup.startswith(transcript + "\n"))
+        self.assertEqual(json.loads(followup.rsplit("\n", 1)[1]), new_user)
+
     def test_invalid_current_image_fails_but_old_remote_image_is_only_text(self):
         with self.assertRaises(V.AgentV3ImageError):
             V.build_task_body(ACCOUNT, {"messages": [
@@ -261,7 +282,7 @@ class FlattenAndBodyTests(unittest.TestCase):
         self.assertFalse(cfg["enable_core_memory"])
         self.assertTrue(cfg["disable_parallel_agent"])
         variables = json.loads(body["render_context"]["variables"])
-        self.assertEqual(variables["input"], "User: hello")
+        self.assertEqual(json.loads(variables["input"].split("\n", 1)[1]), messages[1])
         self.assertEqual(variables["agent_type"], "solo_agent")
         self.assertTrue(variables["is_solo_mode"])
         self.assertEqual(variables["custom_agent_prompt"], "Be brief.")
