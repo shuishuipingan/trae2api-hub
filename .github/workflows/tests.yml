@@ -41,6 +41,7 @@ jobs:
           python -m unittest test_agent_v3_gateway
           python -m unittest test_cache_accounting
           python -m unittest test_issue_fixes
+          python -m unittest test_issue_v115
           python -m unittest test_issue_risk
           python -m unittest test_qoder_adapter test_qoder_http
           python -m unittest test_live_catalog

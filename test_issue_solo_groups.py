@@ -338,9 +338,65 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
         self.pool.pick.assert_not_called()
         self.assertEqual(self.requests, [])
 
+    def test_legacy_solo_4011_falls_back_to_agent_v3(self):
+        """Issue #41: legacy llm_utils_chat 4011 retries over agent-v3; a second
+        4011 on the task channel becomes 429 rate_limited (not an auth error)."""
+        from unittest import mock as _mock
+        self.frames = solo_frames({"code": 4011, "message": "fixture refusal"})
+        P._clear_solo_v3_fallback(ACCOUNT)
+        try:
+            with _mock.patch.object(P.trae_agent_v3, "_urlopen", side_effect=self.fixture):
+                for path in ("/v1/chat/completions", "/v1/agent/chat"):
+                    self.frames = solo_frames({"code": 4011, "message": "fixture refusal"})
+                    P._clear_solo_v3_fallback(ACCOUNT)
+                    self.requests.clear()
+                    status_code, body = self.post(path, "GLM-5.3")
+                    self.assertEqual(status_code, 429, body)
+                    error = json.loads(body)["error"]
+                    self.assertEqual((error["code"], error["type"]), (4011, "rate_limited"))
+                    # legacy SOLO request + agent-v3 open + one rotated conversation retry
+                    self.assertEqual(len(self.requests), 3)
+                    self.assertEqual(self.requests[0].full_url, ENDPOINT)
+                    self.assertIn(P.trae_agent_v3.TASK_PATH, self.requests[1].full_url)
+                    self.assertIn(P.trae_agent_v3.TASK_PATH, self.requests[2].full_url)
+                    # both channels refused -> not pinned, next request tries legacy again
+                    self.assertFalse(P._solo_v3_fallback_active(ACCOUNT))
+        finally:
+            P._clear_solo_v3_fallback(ACCOUNT)
+
+    def test_legacy_solo_4011_success_on_agent_v3_pins_account(self):
+        """When agent-v3 answers the model, the account is pinned for the TTL."""
+        from unittest import mock as _mock
+        ok = (b'event: thought\ndata:{"thought":"fallback ok"}\n\n'
+              b'event: turn_completion\ndata:{"task_completion":true,"finish_reason":"stop"}\n\n')
+        queue = [io.BytesIO(solo_frames({"code": 4011, "message": "fixture refusal"})),
+                 io.BytesIO(ok)]
+        P._clear_solo_v3_fallback(ACCOUNT)
+        try:
+            def fake(req, timeout=None):
+                self.requests.append(req)
+                return queue.pop(0)
+            with _mock.patch.object(P.urllib.request, "urlopen", side_effect=fake), \
+                    _mock.patch.object(P.trae_agent_v3, "_urlopen", side_effect=fake):
+                status_code, body = self.post("/v1/chat/completions", "GLM-5.3")
+            self.assertEqual(status_code, 200, body)
+            self.assertEqual(json.loads(body)["choices"][0]["message"]["content"], "fallback ok")
+            self.assertEqual(len(self.requests), 2)
+            self.assertTrue(P._solo_v3_fallback_active(ACCOUNT))
+            # pinned: the next turn skips legacy llm_utils_chat entirely
+            queue.append(io.BytesIO(ok))
+            with _mock.patch.object(P.trae_agent_v3, "_urlopen", side_effect=fake):
+                status_code, body = self.post("/v1/chat/completions", "GLM-5.3")
+            self.assertEqual(status_code, 200, body)
+            self.assertEqual(len(self.requests), 3)
+            self.assertEqual(self.requests[0].full_url, ENDPOINT)
+            self.assertIn(P.trae_agent_v3.TASK_PATH, self.requests[1].full_url)
+            self.assertIn(P.trae_agent_v3.TASK_PATH, self.requests[2].full_url)
+        finally:
+            P._clear_solo_v3_fallback(ACCOUNT)
+
     def test_provider_business_codes_keep_their_http_class(self):
         for code, status, kind in ((4008, 429, "quota_exceeded"),
-                                   (4011, 429, "rate_limited"),
                                    (4015, 403, "risk_control"),
                                    (4019, 403, "risk_control")):
             with self.subTest(code=code):

@@ -102,6 +102,140 @@ def _remember_v5_agent_type(model_key, agent_type):
             _V5_AGENT_TYPE_CACHE[key] = agent_type
 
 
+_HISTORICAL_IMAGE_TEXT = "[历史图片未重新附上]"
+_IMAGE_LABEL_PLACEHOLDER = "[image]"
+
+
+def _part_image_url_of(part):
+    if not isinstance(part, dict):
+        return None
+    img = part.get("image_url")
+    if isinstance(img, dict) and isinstance(img.get("url"), str):
+        return img["url"]
+    if isinstance(img, str):
+        return img
+    if str(part.get("type") or "").strip().lower() in ("image_url", "input_image", "image") or "image_url" in part:
+        for key in ("url", "image"):
+            val = part.get(key)
+            if isinstance(val, str) and val:
+                return val
+    return None
+
+
+def _active_image_turn_range(messages):
+    """Indices [start, len(messages)) whose images belong to the active turn.
+
+    Trailing contiguous user messages plus trailing tool results (e.g. Claude
+    Code Read tool returning a screenshot) count as the active turn. Older
+    turns' images are text placeholders and are never re-uploaded.
+    """
+    msgs = [m for m in (messages or []) if isinstance(m, dict)]
+    # Map back to original indices
+    idxs = [i for i, m in enumerate(messages or []) if isinstance(m, dict)]
+    if not idxs:
+        return len(messages or []), len(messages or []), msgs
+    j = len(idxs) - 1
+    last_role = str(idxs and (messages[idxs[j]] or {}).get("role") or "").strip().lower()
+    if last_role in ("system", "developer"):
+        while j >= 0 and str((messages[idxs[j]] or {}).get("role") or "").strip().lower() in ("system", "developer"):
+            j -= 1
+    if j < 0:
+        return len(messages), len(messages), []
+    last_role = str((messages[idxs[j]] or {}).get("role") or "").strip().lower()
+    start_j = j
+    while start_j >= 0:
+        r = str((messages[idxs[start_j]] or {}).get("role") or "").strip().lower()
+        if r in ("user", "tool"):
+            start_j -= 1
+        else:
+            break
+    start_pos = start_j + 1
+    if start_pos > j:
+        return len(messages), len(messages), []
+    return idxs[start_pos], idxs[j] + 1, [messages[k] for k in idxs[start_pos:j + 1]]
+
+
+def _collect_and_upload_current_images(account, payload, uploader=None):
+    """Upload active-turn inline images once and return {msg_index: [(part_idx, image_id), ...]}.
+
+    Reuses trae_agent_v3's official 3-step upload pipeline and (uid, sha256)
+    cache so retries never re-upload the same image. Non-inline URLs raise
+    AgentV3ImageError (never silently dropped).
+    """
+    messages = payload.get("messages") if isinstance(payload, dict) else None
+    if not isinstance(messages, list):
+        return {}
+    start, end, _slice = _active_image_turn_range(messages)
+    if start >= end:
+        return {}
+    targets = []
+    for mi in range(start, end):
+        m = messages[mi]
+        content = m.get("content") if isinstance(m, dict) else None
+        if not isinstance(content, list):
+            continue
+        for pi, part in enumerate(content):
+            url = _part_image_url_of(part)
+            if url:
+                targets.append((mi, pi, url))
+    if not targets:
+        return {}
+    import trae_agent_v3 as _a3
+
+    def _default_upload(data, mime):
+        return _a3.upload_image(account, data, mime)
+
+    up = uploader or _default_upload
+    out = {}
+    for mi, pi, url in targets:
+        clean_url = url
+        if isinstance(clean_url, str) and clean_url.startswith("data:image/") and ";base64" not in clean_url.split(",", 1)[0].lower():
+            raise _a3.AgentV3ImageError("image data URL must be base64 encoded")
+        data, mime, _ext = _a3.parse_inline_image(clean_url)
+        iid = up(data, mime)
+        if not isinstance(iid, str) or not iid.strip():
+            raise RuntimeError("v5 image upload returned an empty image_id")
+        out.setdefault(mi, {})[pi] = iid.strip()
+    return out
+
+
+def _format_msg_with_images(msg, image_map=None, label_prefix="Image"):
+    """Render message text with [Image #k] markers for uploaded current images."""
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if not isinstance(content, list):
+        return _extract_text_content(content)
+    parts = []
+    image_map = image_map or {}
+    counter = 0
+    for pi, part in enumerate(content):
+        url = _part_image_url_of(part)
+        if url is not None:
+            counter += 1
+            if pi in image_map:
+                parts.append("[%s #%d]" % (label_prefix, counter))
+            else:
+                parts.append(_HISTORICAL_IMAGE_TEXT)
+            continue
+        txt = _extract_text_content([part]) if isinstance(part, dict) else str(part or "")
+        if txt:
+            parts.append(txt)
+    return "\n".join(parts)
+
+
+def _append_image_parts(umsg_obj, image_map):
+    """Append {"type":"image","image_id":...} entries in part order to user_message.
+
+    Accepts either {part_index: image_id} (single message) or an ordered list
+    of image_ids (several messages in the active turn).
+    """
+    if not image_map:
+        return umsg_obj
+    ids = [image_map[k] for k in sorted(image_map)] if isinstance(image_map, dict) else list(image_map)
+    for image_id in ids:
+        umsg_obj["messages"].append({"type": "image", "image_id": image_id})
+    return umsg_obj
+
+
 def _extract_text_content(content):
     """Extract plain text from string or OpenAI multimodal content list."""
     if isinstance(content, str):
@@ -1064,11 +1198,16 @@ def _trailing_tool_messages(turns):
 
 def build_v5_request(account, payload, model_key, display_name=None, session_key=None, store=None,
                      force_fresh=False, agent_type_override=None, remote_agent_models=None,
-                     use_max_mode=False):
+                     use_max_mode=False, image_uploader=None):
     """Build a /api/agent/v5/generate JSON request body and session metadata.
 
     Returns (body_dict, state_obj, full_to_orig, meta_dict).
+    Current-turn inline images are uploaded through the official ImageX/TOS
+    pipeline and attached as {"type":"image","image_id":...} in user_message
+    (issue #40). Historical images stay as text placeholders.
     """
+    current_images_by_index = _collect_and_upload_current_images(
+        account, payload, uploader=image_uploader)
     store = store if store is not None else SESSION_STORE
     uid = str(getattr(account, "uid", "") or "anon").strip()
     norm_skey = _normalize_session_key(session_key)
@@ -1143,7 +1282,9 @@ def build_v5_request(account, payload, model_key, display_name=None, session_key
         arid = state.agent_run_id or str(uuid.uuid4())
         state.user_message_id = umid
         state.agent_run_id = arid
-        user_txt = _extract_text_content(turns[-1].get("content")) or "Continue."
+        last_orig_idx = len(payload.get("messages") or []) - 1
+        follow_imgs = current_images_by_index.get(last_orig_idx) or {}
+        user_txt = _format_msg_with_images(turns[-1], follow_imgs) or "Continue."
         body = {
             "context_id": state.context_id,
             "history_id_list": list(state.history_id_list),
@@ -1154,9 +1295,9 @@ def build_v5_request(account, payload, model_key, display_name=None, session_key
                 "agent_run_id": arid,
             },
             "input": {
-                "user_message": {
+                "user_message": _append_image_parts({
                     "messages": [{"type": "text", "text_content": user_txt}],
-                }
+                }, follow_imgs),
             },
         }
         return body, state, dict(state.full_to_orig), {"mode": "user_followup", "turn_count": len(turns)}
@@ -1190,14 +1331,29 @@ def build_v5_request(account, payload, model_key, display_name=None, session_key
             "rule_type": "always_apply",
         })
 
+    _mstart, _mend, _mslice = _active_image_turn_range(payload.get("messages") or [])
+    # Uploaded image_ids for the active turn, in message/part order (deduplicated).
+    active_image_ids = []
+    for mi in range(_mstart, _mend):
+        for pi in sorted(current_images_by_index.get(mi) or {}):
+            iid = current_images_by_index[mi][pi]
+            if iid not in active_image_ids:
+                active_image_ids.append(iid)
+    active_image_map = {i: iid for i, iid in enumerate(active_image_ids)}
     if len(turns) == 1 and last_role == "user":
-        user_txt = _extract_text_content(turns[0].get("content")) or "Hello"
+        only_map = current_images_by_index.get(len(payload.get("messages") or []) - 1) or {}
+        user_txt = _format_msg_with_images(turns[0], only_map) or "Describe the attached image."
     else:
         # Inline history directly into user_message instead of raw_rules (CONVERSATION_HISTORY.md):
         # Trae CN v5/generate silently drops oversized raw_rules entries, collapsing prompt_tokens
         # to ~19k and causing model amnesia ("there are no tool outputs in the conversation").
         inline_ctx = _format_history_epoch(turns, cache_key=cache_key, max_chars=120000, tool_cap=16000)
+        last_orig_idx = len(payload.get("messages") or []) - 1
+        last_map = current_images_by_index.get(last_orig_idx) or {}
+        last_txt = _format_msg_with_images(turns[-1], last_map) if last_role == "user" else None
         if last_role == "user":
+            if last_txt:
+                inline_ctx = (inline_ctx + "\n\nUser (latest): " + last_txt).strip()
             user_txt = (
                 "## Conversation Transcript\n\n"
                 + inline_ctx
@@ -1248,13 +1404,13 @@ def build_v5_request(account, payload, model_key, display_name=None, session_key
             "agent_run_id": arid,
         },
         "input": {
-            "user_message": {
+            "user_message": _append_image_parts({
                 "messages": [{"type": "text", "text_content": user_txt}],
-            }
+            }, active_image_map),
         },
         "run_context": run_context,
     }
-    return body, new_state, full_to_orig, {"mode": "fresh", "turn_count": len(turns)}
+    return body, new_state, full_to_orig, {"mode": "fresh", "turn_count": len(turns), "images": len(active_image_ids)}
 
 
 def build_v5_headers(account, client_meta=None):

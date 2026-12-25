@@ -41,6 +41,7 @@ from collections import OrderedDict
 
 AGENT_V3_ORIGIN = "https://api5-normal.mchost.guru"
 TASK_PATH = "/api/agent/v3/create_agent_task"
+INTERRUPT_PATH = "/api/agent/v3/interrupt"
 UPLOAD_URL_PATH = "/api/ide/v1/get_resource_upload_url"
 UPLOAD_COMMIT_PATH = "/api/ide/v1/commit_resource_upload_result"
 
@@ -1071,6 +1072,15 @@ class ToolTurn:
         self.pending = set()
         self.full_body = None
         self.retry = None
+        # Per-request execution state for streaming retry / cancellation.
+        self.retry_4011_body = None   # callable -> rebuilt body bytes (rotated scope)
+        self._retry_4011_open = None  # installed by open()
+        self._4011_retried = False
+        self.account = None
+        self.task_id = None
+        self.finished = False
+        self.saw_visible = False
+        self._interrupt_sent = False
 
     def prepare(self, messages, uid, scope, conversation, model, servers):
         scope_key = _digest([uid, str(scope or ""), conversation, model, servers])
@@ -1151,6 +1161,21 @@ class ToolTurn:
         # Bind the exact set sent upstream to this response, including an empty
         # tool_choice. SlottedResponse forwards attributes for the other APIs.
         response.agent_v3_turn = self
+        self.account = account
+        self.task_id = None
+        self.finished = False
+        self.saw_visible = False
+        self._interrupt_sent = False
+        body_factory = self.retry_4011_body
+        if callable(body_factory):
+            def _open_retry_4011():
+                raw = body_factory()
+                fresh = open_task(account, raw, timeout=timeout)
+                fresh.agent_v3_turn = self
+                return fresh
+            self._retry_4011_open = _open_retry_4011
+        else:
+            self._retry_4011_open = None
         if self.full_body:
             full_body, self.full_body = self.full_body, None
 
@@ -1160,6 +1185,17 @@ class ToolTurn:
 
             self.retry = retry
         return response
+
+    def interrupt_if_unfinished(self):
+        """Free the upstream task if this response is abandoned before completion."""
+        if (self.finished or self._interrupt_sent or not self.task_id
+                or self.account is None):
+            return False
+        self._interrupt_sent = True
+        try:
+            return bool(interrupt_task(self.account, self.task_id))
+        except Exception:                              # noqa: BLE001
+            return False
 
 
 def _render_variables(uid, device_id, model_key, prompt, system_prompt, now=None):
@@ -1387,6 +1423,43 @@ def open_task(account, body_bytes, *, timeout=180, origin=None, opener=None,
     return (opener or _urlopen)(req, timeout=timeout)
 
 
+def interrupt_task(account, task_id, *, timeout=None, opener=None, origin=None):
+    """Best-effort POST /api/agent/v3/interrupt for a task created by turn.open.
+
+    The official client sends {"task_id": <task_created.task_id>} to this
+    endpoint when the user stops a turn.  Calling it on client disconnect frees
+    the upstream task instead of leaving it running (and occupying account
+    concurrency) after this process stopped reading its stream.
+    """
+    tid = str(task_id or "").strip()
+    if not tid:
+        return False
+    if timeout is None:
+        try:
+            timeout = float(os.environ.get("TRAE_AGENT_V3_INTERRUPT_TIMEOUT") or 3)
+        except (TypeError, ValueError):
+            timeout = 3.0
+    base = _origin(account, origin)
+    headers = build_headers(account, accept="application/json", json_body=True)
+    data = json.dumps({"task_id": tid}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(base + INTERRUPT_PATH, data=data, headers=headers, method="POST")
+    with (opener or _urlopen)(req, timeout=max(0.5, timeout)) as resp:
+        try:
+            raw = resp.read(4096)
+        except Exception:                              # noqa: BLE001
+            raw = b""
+    if not raw:
+        return True
+    try:
+        parsed = json.loads(raw.decode("utf-8", "replace"))
+    except Exception:                                  # noqa: BLE001
+        return True
+    code = parsed.get("code") if isinstance(parsed, dict) else None
+    if code not in (None, 0, "0", "200"):
+        raise AgentV3RemoteError(code, str(parsed.get("message") or "")[:200])
+    return True
+
+
 # ---------------------------------------------------------------------------
 # SSE parsing
 # ---------------------------------------------------------------------------
@@ -1433,23 +1506,88 @@ def iter_events(resp):
         yield item
 
 
+def _stream_error_code(event, data):
+    if event not in ("error", "") or not isinstance(data, dict):
+        return None
+    err = data.get("error") if isinstance(data.get("error"), dict) else {}
+    code = data.get("code", err.get("code"))
+    return None if code is None else str(code)
+
+
 def _turn_events(resp, turn):
-    """Retry an expired provider history once, before any model output."""
-    for event, data in iter_events(resp):
-        if turn and turn.retry:
-            error = data if event in ("error", "") and isinstance(data, dict) else {}
-            if isinstance(error.get("error"), dict):
-                error = error["error"]
-            if str(error.get("code")) == "4000105":
-                retry, turn.retry = turn.retry, None
+    """Retry an expired provider history (4000105) or stuck conversation (4011) once.
+
+    Both retries happen strictly before any model delta reaches the caller:
+    - 4000105 (history invalid): falls back to the full transcript.
+    - 4011 before any client-visible delta: calls /api/agent/v3/interrupt for
+      this task's task_id (so the old task does not keep occupying the account),
+      then asks turn._retry_4011_open() (a fresh conversation_id) once.
+      A second 4011 (or any 4011 after output started) is yielded to the caller
+      unchanged so upstream rate limits are surfaced instead of amplified.
+    """
+    cur = resp
+    while True:
+        restarted = False
+        for event, data in iter_events(cur):
+            code = _stream_error_code(event, data)
+            if turn and turn.retry:
+                if code == "4000105":
+                    retry, turn.retry = turn.retry, None
+                    turn.ids.clear()
+                    with retry() as fresh:
+                        yield from iter_events(fresh)
+                    return
+                if event in ("history", "thought", "tool_call", "message", "output",
+                             "token_usage", "turn_completion", "done", "chat_done"):
+                    turn.retry = None
+            if turn and isinstance(data, dict) and event == "task_created":
+                tid = data.get("task_id")
+                if isinstance(tid, str) and tid.strip():
+                    turn.task_id = tid.strip()
+            if (turn and code == "4011" and not turn.saw_visible
+                    and not turn._4011_retried and callable(turn._retry_4011_open)):
+                turn._4011_retried = True
+                old_tid, turn.task_id = turn.task_id, None
+                turn._interrupt_sent = False
+                if old_tid:
+                    try:
+                        interrupt_task(turn.account, old_tid)
+                    except Exception:                      # noqa: BLE001
+                        pass
                 turn.ids.clear()
-                with retry() as fresh:
-                    yield from iter_events(fresh)
-                return
-            if event in ("history", "thought", "tool_call", "message", "output",
-                         "token_usage", "turn_completion", "done", "chat_done"):
-                turn.retry = None
-        yield event, data
+                turn.prefix = None
+                turn.next_role = "user"
+                turn.last_calls = []
+                turn.pending = set()
+                turn.finished = False
+                try:
+                    cur = turn._retry_4011_open()
+                except urllib.error.HTTPError as exc:
+                    raw = b""
+                    try:
+                        raw = exc.read(64 * 1024)
+                    except Exception:                      # noqa: BLE001
+                        pass
+                    finally:
+                        try:
+                            exc.close()
+                        except Exception:                  # noqa: BLE001
+                            pass
+                    obj = {}
+                    try:
+                        obj = json.loads(raw.decode("utf-8", "replace"))
+                    except Exception:                      # noqa: BLE001
+                        obj = {}
+                    code2 = obj.get("code") if isinstance(obj, dict) else None
+                    msg2 = (obj.get("message") if isinstance(obj, dict) else "") or raw[:200].decode("utf-8", "replace")
+                    if code2 not in (None, 0, "0"):
+                        raise AgentV3RemoteError(code2, str(msg2)[:300]) from exc
+                    raise AgentV3RemoteError(exc.code, str(msg2)[:300]) from exc
+                restarted = True
+                break
+            yield event, data
+        if not restarted:
+            return
 
 
 def _history_step(data):
@@ -1619,7 +1757,23 @@ def iter_deltas(resp, allowed_names=None):
 
     delta keys mirror the SOLO generator: content / reasoning_content / tool_calls.
     Only advertise calls to tools offered by the client for this request.
+
+    If the consumer stops early (client disconnect, error, cancellation) while
+    the upstream task has not finished, POST /api/agent/v3/interrupt for the
+    task_id so the account is not left occupied by an abandoned task.
     """
+    turn = getattr(resp, "agent_v3_turn", None)
+    try:
+        yield from _iter_deltas_core(resp, allowed_names=allowed_names)
+    finally:
+        if turn is not None:
+            try:
+                turn.interrupt_if_unfinished()
+            except Exception:                          # noqa: BLE001
+                pass
+
+
+def _iter_deltas_core(resp, allowed_names=None):
     turn = getattr(resp, "agent_v3_turn", None)
     allowed = turn.allowed if turn else set(allowed_names or ())
     progress = []
@@ -1670,6 +1824,8 @@ def iter_deltas(resp, allowed_names=None):
                     progress.append(thought)
                 has_text = True
             if delta:
+                if turn:
+                    turn.saw_visible = True
                 yield delta, None, None
             continue
         if event in ("output", "message"):
@@ -1684,6 +1840,8 @@ def iter_deltas(resp, allowed_names=None):
                     progress.append(text)
                 has_text = True
             if delta:
+                if turn:
+                    turn.saw_visible = True
                 yield delta, None, None
             continue
         if event == "tool_call":
@@ -1782,6 +1940,8 @@ def iter_deltas(resp, allowed_names=None):
             continue
         if event == "turn_completion":
             saw_turn_completion = True
+            if turn:
+                turn.finished = True
             if "task_completion" in data:
                 task_completion = bool(data.get("task_completion"))
             reason = data.get("finish_reason") or data.get("stop_reason") or ""
@@ -1793,6 +1953,8 @@ def iter_deltas(resp, allowed_names=None):
             continue
         if event in ("done", "chat_done"):
             saw_turn_completion = True
+            if turn:
+                turn.finished = True
             reason = data.get("finish_reason") or data.get("stop_reason") or ""
             reason = str(reason or "").strip().lower()
             if reason:
@@ -1826,6 +1988,9 @@ def iter_deltas(resp, allowed_names=None):
             pass
         else:
             finish_reason = "tool_calls"
+        if turn:
+            turn.saw_visible = True
+            turn.finished = True
         if turn and finish_reason == "tool_calls":
             turn.save("".join(progress), calls)
         yield {"tool_calls": calls}, None, None

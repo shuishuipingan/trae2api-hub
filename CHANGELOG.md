@@ -1,3 +1,32 @@
+## [1.15.0] - 2026-12-25
+
+### 修复与合并
+
+- **#40 v5 通道图片输入（多模态）**：
+  - `trae_v5.py` 新增当前轮图片采集与上传：复用 `trae_agent_v3.upload_image()` 的官方三步流程（`get_resource_upload_url` → PUT `Content-CRC32` → `commit_resource_upload_result`，按 `(uid, sha256)` 缓存），把 `{"type":"image","image_id":...}` 追加进 `user_message.messages`，正文带 `[Image #N]` 标记。
+  - 支持 http(s) 以外仅内联 base64 PNG/JPEG/WebP/GIF；远程 URL 明确报 `AgentV3ImageError`（400），不再静默替换成 `[image attached]` 文本。历史轮次/旧 assistant 消息里的图片只保留占位，不重复上传；纯文本请求不触发上传。
+  - 真机验证：`minimax-m4` 经 `/v1/chat/completions` 发送内联 PNG（数字 42），模型正确回答 `42`；红方块测试回答“红色”。
+- **#41 旧 SOLO 通道（`llm_utils_chat`）稳定 4011 → 透明回落 agent-v3**：
+  - 借鉴 Magpie 最新插件的 `onV3` hold 策略：某账号在旧 SOLO 通道首字节前返回 4011（SSE `event:error` 或 HTTP 级 4011）时，把该账号临时钉到 agent-v3 `create_agent_task` 并**同一请求重试**；成功后 1 小时内该账号的 CN SOLO 模型直接走 agent-v3（`TRAE_SOLO_V3_FALLBACK_TTL` 可调，默认 3600s）。
+  - 覆盖 `/v1/chat/completions` 流式/非流式、`/v1/agent/chat`、`/v1/responses`、`/v1/messages`（流式经 `_SoloV3FallbackResponse` 惰性探测首帧并切换，非流式经 `trae_solo_chat` 回落）。
+  - 真机验证：本机账号旧通道 4011 的 `glm-5.3` 现经回落返回 `OK`/`STREAM_OK`/`RESP_OK`，日志出现 `pinned to agent-v3 for 3600s`；随后请求不再撞旧通道。
+- **#42 多智能体负载下 agent-v3 流内 4011 放大**：
+  - **主动取消上游任务**：`trae_agent_v3.interrupt_task()` 调用官方 `POST /api/agent/v3/interrupt`（body `{"task_id": ...}`，真机验证返回 200）。`iter_deltas` 记录 `task_created.task_id`，在客户端断连/流异常/首字节前 4011 轮换前主动 interrupt，避免被放弃的任务继续占用账号；任务正常结束（`turn_completion`/`done`/工具调用完成）不会误取消。
+  - **首字节前 4011 仅轮换一次**：`_turn_events` 先 interrupt 旧任务，再用新 `conversation_id` 对同一账号重试一次；第二次 4011 立即上抛并进入账号冷却，不再按 1 秒间隔反复重开放大；已输出正文/思考后的 4011 不重试，只 interrupt + 短冷却。
+  - **账号 4011 递增冷却**：同一账号连续 4011 冷却 60s → 120s → 240s → 480s → 900s 封顶，同时 `POOL.pick` 因冷却自动改选其他账号。
+  - **真正落实 `TRAE_MAX_INFLIGHT`**：此前 `/v1/chat/completions` 的 SOLO/v5/agent-v3 流式与缓冲路径未占用账号 inflight 槽，导致多子代理共享会话前缀时全部粘在同一账号。现在所有 SOLO/agent-v3/v5 响应生命周期内持有 `trae_hold_slot`/`add_inflight`，粘性账号饱和后 `POOL.pick` 自动解绑并分散到其他账号。
+  - **chunked 终止修复**：客户端带 `Connection: close` 时也始终写 `0\r\n\r\n` 终止块，修复 Python `urllib` 流式读取报 `IncompleteRead`。
+- **合并 PR #45（工具调用历史复用）**：
+  - 合并 `NanaaaNya` 的 `codex/agent-v3-tool-history`：仅在账号/调用方/会话/模型/工具定义/消息前缀/上次返回调用完全匹配且末尾是完整工具结果时，引用上游 `history_id_list` 并只发送增量结果；其余按角色+调用 ID 换行发送完整对话。过期历史（4000105）回退一次。
+  - 工具显示名优先沿用客户端原名（仅与 Trae 调度工具重名时加 `client_` 前缀）；按 `history` 帧区分 ToolSearch/DeferExecuteTool 调度阶段与最终回答，检索旁白不进入正文；只转发需要客户端执行的已声明工具调用；无工具请求不缓冲。
+  - 回归：`test_agent_v3`、`test_agent_v3_gateway` 在合并后全部通过（新增工具历史匹配/失效/并行调用/命名用例）。
+
+### 验证
+
+- 新增 `test_issue_v115.py`（14 项）：v5 当前轮图片上传/历史图片不重传/远程 URL 拒绝/多图顺序/纯文本不调用上传；agent-v3 interrupt 请求体、首字节前 4011 中断+重试一次、输出后 4011 不重试、提前关闭/失败中断任务、正常完成不中断、连续 4011 冷却升级；`_SoloV3FallbackResponse` 切换与透传、4011 信封不自动重开。
+- `test_issue_solo_groups.py` 新增旧 SOLO 4011 回落 agent-v3、成功钉住账号的两项用例，并更新业务码测试（4011 不再直接 429）。
+- 本地全量回归：核心 253、单元 425、用量 64、HTTP 115、SOLO 52、打包 67（跳过 5）、面板 57/29 全部通过。
+
 ## [1.14.1] - 2026-12-22
 
 ### 修复 #39：设备绑定成功后 agent-v3 仍持续 4011

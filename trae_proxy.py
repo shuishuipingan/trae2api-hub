@@ -94,7 +94,7 @@ except Exception:                           # ImportError / 语法错误都回�
 
 TRAE_CLIENT_SOURCE = "trae_client" if _trae_client is not None else "embedded"
 
-VERSION = "1.14.1"
+VERSION = "1.15.0"
 
 SOLO_MODEL_ALIASES = {
     "Seed-Code": "Doubao-Seed-Code",
@@ -313,6 +313,19 @@ def _build_agent_v3_body(account, payload, model_key, session_scope="",
         _account_view(account), payload, model_key,
         effort=_agent_v3_effort(payload, model_key),
         session_scope=scope, explicit_session=explicit_session, turn=turn)
+
+    def _rebuild_after_4011():
+        # Issue #39/#42: a conversation stuck upstream answers 4011 for every
+        # task; rotate to a fresh conversation_id before asking again.
+        _rotate_agent_v3_conversation(session_scope, explicit_session, payload)
+        new_scope = _agent_v3_effective_scope(session_scope, explicit_session, payload)
+        rebuilt = trae_agent_v3.build_task_body(
+            _account_view(account), payload, model_key,
+            effort=_agent_v3_effort(payload, model_key),
+            session_scope=new_scope, explicit_session=explicit_session, turn=turn)
+        return json.dumps(rebuilt, ensure_ascii=False).encode("utf-8")
+
+    turn.retry_4011_body = _rebuild_after_4011
     return body, turn
 
 
@@ -341,6 +354,8 @@ def _trae_agent_v3_chat(account, payload, model_key, timeout=180,
                                             timeout=timeout,
                                             session_scope=session_scope,
                                             explicit_session=explicit_session)
+        except _AgentV3FinalRateLimit:
+            raise
         except ProviderRateLimit:
             if attempt == 0 and _rotate_agent_v3_conversation(
                     session_scope, explicit_session, payload):
@@ -396,6 +411,12 @@ def _trae_agent_v3_chat_once(account, payload, model_key, timeout=180,
                 usage = counts
             if reason:
                 finish = reason
+    except ProviderRateLimit:
+        if getattr(turn, "_4011_retried", False):
+            # The stream already consumed its single rotated-conversation retry
+            # inside _turn_events; do not retry again in the outer wrapper.
+            raise _AgentV3FinalRateLimit() from None
+        raise
     finally:
         try:
             resp.close()
@@ -498,6 +519,84 @@ def _trae_v5_chat(account, payload, model_key, timeout=180,
     return {"content": "".join(text), "reasoning": "".join(reasoning),
             "tool_calls": calls, "finish_reason": finish,
             "usage": usage_out, "model": model_key}
+
+
+# ---------------------------------------------------------------------------
+# Issue #41: legacy SOLO (llm_utils_chat) may answer 4011 for an account while
+# the agent-v3 task endpoint (create_agent_task) serves the same model fine.
+# After a pre-output 4011 we retry that account once over agent-v3; on success
+# the account is pinned to agent-v3 for a while (like Magpie's V3_HOLD).
+# ---------------------------------------------------------------------------
+_SOLO_V3_FALLBACK = {}          # uid -> monotonic expiry
+_SOLO_V3_FALLBACK_LOCK = threading.Lock()
+try:
+    _SOLO_V3_FALLBACK_TTL = float(os.environ.get("TRAE_SOLO_V3_FALLBACK_TTL") or 3600)
+except (TypeError, ValueError):
+    _SOLO_V3_FALLBACK_TTL = 3600.0
+
+
+def _solo_v3_fallback_eligible(model_key):
+    """Whether this CN model can be served by agent-v3 when llm_utils_chat refuses."""
+    key = str(model_key or "").strip()
+    if not key or key not in SOLO_AGENT_MODELS:
+        return False
+    if _v5_enabled(key):
+        return False
+    return True
+
+
+def _solo_v3_fallback_active(account):
+    if account is None:
+        return False
+    uid = str(getattr(account, "uid", "") or "")
+    if not uid:
+        return False
+    now = time.monotonic()
+    with _SOLO_V3_FALLBACK_LOCK:
+        exp = _SOLO_V3_FALLBACK.get(uid, 0.0)
+        if exp and exp <= now:
+            _SOLO_V3_FALLBACK.pop(uid, None)
+            return False
+        return exp > now
+
+
+def _mark_solo_v3_fallback(account, reason="4011"):
+    if account is None:
+        return False
+    uid = str(getattr(account, "uid", "") or "")
+    if not uid:
+        return False
+    with _SOLO_V3_FALLBACK_LOCK:
+        if len(_SOLO_V3_FALLBACK) > 4096:
+            now = time.monotonic()
+            for key in [k for k, v in _SOLO_V3_FALLBACK.items() if v <= now]:
+                _SOLO_V3_FALLBACK.pop(key, None)
+        _SOLO_V3_FALLBACK[uid] = time.monotonic() + _SOLO_V3_FALLBACK_TTL
+    log("account %s pinned to agent-v3 for %.0fs (%s on legacy SOLO)"
+        % (uid[:8], _SOLO_V3_FALLBACK_TTL, reason), level="WARN", tag="chat")
+    return True
+
+
+def _clear_solo_v3_fallback(account):
+    uid = str(getattr(account, "uid", "") or "") if account is not None else ""
+    if uid:
+        with _SOLO_V3_FALLBACK_LOCK:
+            _SOLO_V3_FALLBACK.pop(uid, None)
+
+
+def _solo_v3_fallback_open(account, payload, model_key, usage_scope="",
+                           explicit_session=None, timeout=180):
+    """Open the same chat request over agent-v3 for this account (issue #41)."""
+    body_obj, turn = _build_agent_v3_body(
+        account, payload, model_key, session_scope=usage_scope,
+        explicit_session=explicit_session)
+    body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+    resp = turn.open(_account_view(account), body, timeout=timeout)
+    holder = {"requested_model": str(payload.get("model") or model_key),
+              "solo_model": model_key, "account": account,
+              "agent_v3_effort": body_obj.get("reasoning_effort_level"),
+              "agent_v3_turn": turn}
+    return resp, holder
 
 
 CURRENT_REALM = os.environ.get("TRAE_PROXY_DEFAULT_REALM", "cn")
@@ -977,6 +1076,14 @@ class ProviderRateLimit(TerminalProviderError):
 
     def __init__(self):
         super().__init__(429, "Trae 4011: upstream rate limit; wait before retrying.")
+
+
+class _AgentV3FinalRateLimit(ProviderRateLimit):
+    """4011 that already consumed the single rotated-conversation retry."""
+
+    def __init__(self):
+        TerminalProviderError.__init__(
+            self, 429, "Trae 4011: upstream rate limit; wait before retrying.")
 
 
 class ProviderRisk(TerminalProviderError):
@@ -7148,6 +7255,34 @@ def trae_solo_chat(account, payload, timeout=180, session_scope="",
         return _trae_agent_v3_chat(account, payload, model, timeout=timeout,
                                    session_scope=session_scope,
                                    explicit_session=explicit_session)
+    # Issue #41: an account whose legacy llm_utils_chat answers 4011 is pinned
+    # to agent-v3 for a while; later turns skip the refused channel entirely.
+    if _solo_v3_fallback_eligible(model) and _solo_v3_fallback_active(account):
+        return _trae_agent_v3_chat(account, payload, model, timeout=timeout,
+                                   session_scope=session_scope,
+                                   explicit_session=explicit_session)
+    try:
+        return _trae_solo_legacy_chat_once(account, payload, model, timeout=timeout,
+                                           session_scope=session_scope,
+                                           explicit_session=explicit_session)
+    except ProviderRateLimit:
+        if not _solo_v3_fallback_eligible(model):
+            raise
+        log("legacy SOLO 4011 for account %s on '%s'; retrying over agent-v3"
+            % (str(getattr(account, "uid", ""))[:8], model), level="WARN", tag="chat")
+        try:
+            result = _trae_agent_v3_chat(account, payload, model, timeout=timeout,
+                                         session_scope=session_scope,
+                                         explicit_session=explicit_session)
+        except Exception:
+            raise
+        _mark_solo_v3_fallback(account, reason="4011")
+        return result
+
+
+def _trae_solo_legacy_chat_once(account, payload, model, timeout=180,
+                                session_scope="", explicit_session=None):
+    """One buffered llm_utils_chat turn (no fallback)."""
     body = json.dumps(_solo_body(payload, model, session_scope=session_scope,
                                  explicit_session=explicit_session),
                       ensure_ascii=False).encode("utf-8")
@@ -7288,6 +7423,87 @@ class SlottedResponse(object):
     @property
     def closed(self):
         return getattr(self._resp, "closed", False)
+
+
+class _SoloV3FallbackResponse(object):
+    """Issue #41: transparently switch a legacy SOLO stream to agent-v3 on 4011.
+
+    The first SSE data frame is inspected lazily. If it is a 4011 refusal
+    (nothing has been emitted yet), the legacy stream is closed and the same
+    request is reopened over agent-v3 create_agent_task for the same account;
+    subsequent iteration yields the agent-v3 stream.
+    """
+
+    def __init__(self, resp, fallback):
+        self._resp = resp
+        self._fallback = fallback
+        self._new = None
+        self._iter = None
+        self.agent_v3_turn = None
+        self.agent_v3_transport = False
+
+    def ensure(self):
+        """Peek the first data frame; switch to agent-v3 now if it is a 4011."""
+        if self._iter is not None:
+            return self
+        it = iter(self._resp)
+        head = []
+        refused = False
+        for raw in it:
+            line = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            s = line.strip()
+            head.append(raw)
+            if s.startswith("data:"):
+                obj = _trae_json_or_none(s[5:].strip())
+                if isinstance(obj, dict) and str(obj.get("code")) == "4011":
+                    refused = True
+                break
+        if refused:
+            try:
+                self._resp.close()
+            except Exception:                          # noqa: BLE001
+                pass
+            fresh, turn = self._fallback()
+            self._new = fresh
+            self.agent_v3_turn = turn
+            self.agent_v3_transport = True
+            self._iter = iter(fresh)
+            return self
+
+        def _replay():
+            for raw in head:
+                yield raw
+            yield from it
+
+        self._iter = _replay()
+        return self
+
+    def __iter__(self):
+        if self._iter is None:
+            self.ensure()
+        yield from self._iter
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def close(self):
+        for obj in (self._new, self._resp):
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:                      # noqa: BLE001
+                    pass
+
+    @property
+    def closed(self):
+        return getattr(self._resp, "closed", False)
+
+    def __getattr__(self, name):
+        return getattr(self._resp, name)
 
 
 def trae_hold_slot(account, resp):
@@ -8481,6 +8697,12 @@ def _note_provider_terminal(account, exc, model):
     note = getattr(account, "note_error", None)
     if cooldown is None or not callable(note):
         return
+    if code == 4011:
+        # Issue #42: repeated 4011s on the same account escalate the cooldown
+        # (60s -> 120s -> 240s -> 480s -> 900s cap) instead of retrying every
+        # minute into the same upstream wall.
+        fails = int(getattr(account, "fails", 0) or 0)
+        cooldown = min(900, int(cooldown * (2 ** min(fails, 4))))
     label = "rate limited" if code == 4011 else "quota exhausted"
     try:
         note("Trae %s: %s" % (code, label), code=code, model=model,
@@ -8861,6 +9083,12 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
                 level="WARN", tag="chat")
             continue
 
+        if (solo_model and not agent_v3 and not v5
+                and _solo_v3_fallback_eligible(model_key)
+                and _solo_v3_fallback_active(account)):
+            # Issue #41: this account's legacy SOLO channel is known to answer
+            # 4011; go straight to agent-v3 for it (magpie V3_HOLD behaviour).
+            agent_v3 = True
         resp = None
         code = 0
         detail = ""
@@ -8899,6 +9127,20 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
                     resp = turn.open(_account_view(account), body_bytes, timeout=180)
                 elif solo_model:
                     resp = _open_solo_chat(account, body_bytes, timeout=180)
+                    if _solo_v3_fallback_eligible(model_key):
+                        def _v3_fallback(_acc=account, _mk=model_key):
+                            _mark_solo_v3_fallback(_acc, reason="4011")
+                            _b, _turn = _build_agent_v3_body(
+                                _acc, payload, _mk, session_scope=_scope_id,
+                                explicit_session=_raw_explicit)
+                            _raw = json.dumps(_b, ensure_ascii=False).encode("utf-8")
+                            _fresh = _turn.open(_account_view(_acc), _raw, timeout=180)
+                            if usage_ctx is not None:
+                                usage_ctx["solo_transport"] = "agent_v3"
+                                usage_ctx["effort"] = (_b.get("reasoning_effort_level")
+                                                       or usage_ctx.get("effort"))
+                            return _fresh, _turn
+                        resp = _SoloV3FallbackResponse(resp, _v3_fallback)
                 elif _trae_client is not None and hasattr(_trae_client, "open_chat"):
                     resp = trae_open_chat(account, realm, body_obj, timeout=600)
                 else:
@@ -9256,6 +9498,11 @@ def iter_inner_sse(resp, holder=None, allowed_names=None):
                 ).encode("utf-8")
 
     if holder.get("solo_model"):
+        _ensure = getattr(resp, "ensure", None)
+        if callable(_ensure):
+            # Resolve a lazy legacy-SOLO -> agent-v3 switch (issue #41) before
+            # choosing which wire parser to run.
+            _ensure()
         if holder.get("v5_transport") or _v5_enabled(holder.get("solo_model")):
             try:
                 for delta, finish, usage in _v5_delta_stream(resp):
@@ -9266,7 +9513,10 @@ def iter_inner_sse(resp, holder=None, allowed_names=None):
             except (OSError, http.client.HTTPException, ValueError, TypeError) as exc:
                 raise UpstreamStatus(502, "v5 stream interrupted: %s" % exc) from exc
             return
-        if _agent_v3_enabled(holder.get("solo_model")):
+        if (holder.get("agent_v3_transport") or holder.get("agent_v3_turn")
+                or getattr(resp, "agent_v3_transport", False)
+                or getattr(resp, "agent_v3_turn", None)
+                or _agent_v3_enabled(holder.get("solo_model"))):
             try:
                 for delta, finish, usage in _agent_v3_delta_stream(resp, allowed_names=allowed):
                     if usage is not None:
@@ -12120,6 +12370,8 @@ class Handler(BaseHTTPRequestHandler):
         model_key = solo_key or model
         use_agent_v3 = _agent_v3_enabled(model_key)
         use_v5 = (not use_agent_v3) and _v5_enabled(model_key)
+        if (not use_agent_v3 and not use_v5) and _solo_v3_fallback_active(account):
+            use_agent_v3 = True
         if payload.get("stream") and str(getattr(self, "path", "")).split("?", 1)[0] in (
                 "/v1/chat/completions", "/chat/completions"):
             body_obj = None
@@ -12141,7 +12393,24 @@ class Handler(BaseHTTPRequestHandler):
                                                  session_scope=usage_scope,
                                                  explicit_session=raw_session_key),
                                       ensure_ascii=False).encode("utf-8")
-                    upstream = _open_solo_chat(account, body, 180)
+                    try:
+                        upstream = _open_solo_chat(account, body, 180)
+                    except urllib.error.HTTPError as _exc:
+                        _term = _terminal_provider_from_http_error(_exc)
+                        if (isinstance(_term, ProviderRateLimit)
+                                and _solo_v3_fallback_eligible(model_key)):
+                            # Issue #41: legacy llm_utils_chat can refuse with an
+                            # HTTP-level 4011 too; pin account and use agent-v3.
+                            _mark_solo_v3_fallback(account, reason="4011")
+                            use_agent_v3 = True
+                            body_obj, turn = _build_agent_v3_body(
+                                account, payload, model_key, session_scope=usage_scope,
+                                explicit_session=raw_session_key)
+                            body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+                            upstream = turn.open(_account_view(account), body, timeout=180)
+                        else:
+                            raise
+                upstream = trae_hold_slot(account, upstream)
             except ProviderQuota as exc:
                 _note_provider_terminal(account, exc, model)
                 record_error(model, 429, exc.detail,
@@ -12185,6 +12454,7 @@ class Handler(BaseHTTPRequestHandler):
             if use_v5:
                 holder["v5_transport"] = True
             if use_agent_v3:
+                holder["agent_v3_transport"] = True
                 holder["agent_v3_effort"] = (body_obj or {}).get("reasoning_effort_level")
 
             def _http_error(exc):
@@ -12207,7 +12477,6 @@ class Handler(BaseHTTPRequestHandler):
                              request_id=request_id, **extra)
 
             frames = iter_inner_sse(upstream, holder=holder)
-            _conv_retried = False
             try:
                 # No SSE headers before the first upstream chunk: a first-frame
                 # failure must keep its HTTP status and business code.
@@ -12227,24 +12496,24 @@ class Handler(BaseHTTPRequestHandler):
                 raise _SoloQuotaRetry(exc)
             except TerminalProviderError as exc:
                 upstream.close()
-                # Issue #39: a conversation_id stuck upstream answers 4011 for
-                # every task sent to it (regardless of account or device binding).
-                # Before any client byte was written, rotate to a fresh id and
-                # retry the same account once.
-                if (use_agent_v3 and isinstance(exc, ProviderRateLimit)
-                        and not _conv_retried):
-                    _conv_retried = True
-                    _rotate_agent_v3_conversation(usage_scope, raw_session_key, payload)
-                    log("agent-v3 4011 before output; rotating conversation_id and retrying",
-                        level="WARN", tag="chat")
+                if (not use_agent_v3 and not use_v5
+                        and isinstance(exc, ProviderRateLimit)):
+                    # Issue #41: Trae CN's legacy llm_utils_chat refuses some
+                    # healthy accounts with 4011 on every model/function while
+                    # the agent task channel still answers them (magpie onV3).
+                    # Pin this account to agent-v3 and retry the same request.
+                    _mark_solo_v3_fallback(account, reason="4011")
+                    use_agent_v3 = True
                     try:
+                        trae_accounts.ensure_personal_account(account)
                         body_obj, turn = _build_agent_v3_body(
                             account, payload, model_key, session_scope=usage_scope,
                             explicit_session=raw_session_key)
                         body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
-                        upstream = turn.open(_account_view(account), body, timeout=180)
+                        upstream = trae_hold_slot(
+                            account, turn.open(_account_view(account), body, timeout=180))
                         holder = {"requested_model": model, "solo_model": model_key,
-                                  "account": account,
+                                  "account": account, "agent_v3_transport": True,
                                   "agent_v3_effort": (body_obj or {}).get(
                                       "reasoning_effort_level")}
                         frames = iter_inner_sse(upstream, holder=holder)
@@ -12329,9 +12598,19 @@ class Handler(BaseHTTPRequestHandler):
                     self.close_connection = True
             finally:
                 upstream.close()
-                if begun and not self.close_connection:
+                if begun:
+                    # Always write the chunked terminator, even when the client
+                    # asked for Connection: close. Otherwise strict HTTP/1.1
+                    # clients (urllib requests does) raise IncompleteRead.
                     self._sse_end()
             return
+        _slot_held = False
+        if hasattr(account, "add_inflight"):
+            try:
+                account.add_inflight()
+                _slot_held = True
+            except Exception:                          # noqa: BLE001
+                _slot_held = False
         try:
             result = trae_solo_chat(account, {**payload, "model": model},
                                     session_scope=usage_scope,
@@ -12365,6 +12644,12 @@ class Handler(BaseHTTPRequestHandler):
                          elapsed_ms=int((time.monotonic()-started)*1000))
             label = "agent-v3" if use_agent_v3 else "Trae SOLO"
             return self._error(502, "%s upstream failed: %s" % (label, exc), "upstream_error")
+        finally:
+            if _slot_held:
+                try:
+                    account.release_inflight()
+                except Exception:                      # noqa: BLE001
+                    pass
         effort_requested = requested_effort(payload)
         if use_agent_v3:
             effort_sent = _agent_v3_effort(payload, model_key)

@@ -524,6 +524,13 @@ TRAE_CREDITS_REFRESH_MIN_INTERVAL=8 # 单账号最小自动刷新间隔（秒）
 - **Agent v3**：同一对话复用稳定 `conversation_id`（按 API Key + 对话派生），`session_id` 每轮仍新生成；`render_context.variables.current_time` 固定为当日零点（`date` 仍随日期变化），避免秒级时间戳出现在长 transcript 之前破坏前缀缓存。
 - **命中口径**：只读 prompt 侧字段（`prompt_cache_hit_tokens` / `cache_read_input_tokens` / `cached_tokens` / `prompt_tokens_details.cached_tokens`），不把 `completion_tokens_details` 当命中；多个别名同时存在时取有效正值。上游未报缓存字段时保持「未知」（`cached_reported=false`），不伪造 0% 命中；显式的有效 0 仍记为 0。
 
+### v1.15.0：v5 读图、旧 SOLO 自动回落 agent-v3、4011 放大治理、工具历史复用
+
+- **v5 模型读图（#40）**：`minimax-m4`、`qwen4-max`、`glm-5.4` 等 v5 模型现在支持 OpenAI/Anthropic 格式的内联图片（`data:image/png|jpeg|webp|gif;base64,...`）。网关用执行账号走官方三步上传换取 `image_id` 并附在 `user_message` 上；只上传当前轮图片，历史图片保留占位；远程图片 URL 明确返回 400。
+- **旧 SOLO 4011 自动回落（#41）**：某账号在 `llm_utils_chat` 首字节前返回 4011 时，临时固定走 agent-v3 `create_agent_task` 并同请求重试；成功后该账号 1 小时内（`TRAE_SOLO_V3_FALLBACK_TTL`）的 CN 模型直接走 agent-v3，覆盖 Chat（流/非流）、agent、Responses、Anthropic 入口。
+- **agent-v3 4011 治理（#42）**：通过官方 `POST /api/agent/v3/interrupt` 在断连/失败/轮换前取消未完成任务；首字节前 4011 只轮换一次会话 id，二次 4011 进入账号冷却（60s 起指数递增至 900s）；`TRAE_MAX_INFLIGHT` 现在对 SOLO/v5/agent-v3 全部生效，多个子代理不再全挤在同一账号。
+- **工具历史复用（PR #45）**：严格匹配的工具续轮只发新增工具结果并复用上游 `history_id_list`，减少重复的 ToolSearch 检索；不匹配时回退完整对话，不改变模型正文。
+
 ### 跨设备 / 跨账号
 
 每个账号需要自己有效的 accessToken，以及该账号登录设备的：
