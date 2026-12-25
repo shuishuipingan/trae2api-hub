@@ -114,7 +114,8 @@ class FlattenAndBodyTests(unittest.TestCase):
         self.assertEqual(uploaded, [])
         prompt = json.loads(body["render_context"]["variables"])["input"]
         self.assertIn(V.HISTORICAL_IMAGE_PLACEHOLDER, prompt)
-        self.assertIn("User: new text only", prompt)
+        self.assertEqual(json.loads(prompt.rsplit("\n", 1)[1]),
+                         {"role": "user", "content": "new text only"})
         self.assertNotIn("[Image #", prompt)
         self.assertEqual([m["type"] for m in body["user_input"]["messages"]], ["text"])
         self.assertNotIn("image_id", body["user_input"]["messages"][0])
@@ -199,6 +200,27 @@ class FlattenAndBodyTests(unittest.TestCase):
         self.assertIn("sunny", prompt)
         self.assertIn(V.HISTORICAL_IMAGE_PLACEHOLDER, prompt)
 
+    def test_parallel_results_keep_order_and_ids_before_next_user_turn(self):
+        messages = [
+            {"role": "user", "content": "Read both records."},
+            {"role": "assistant", "tool_calls": [
+                {"id": cid, "function": {"name": "lookup", "arguments": {"record": cid}}}
+                for cid in ("first", "second")]},
+            {"role": "tool", "tool_call_id": "second", "content": "  second line 1\nsecond line 2\n"},
+            {"role": "tool", "tool_call_id": "first", "content": "first result"},
+        ]
+        prompt, _, _ = V.flatten_messages(messages)
+        transcript, cue = prompt.rsplit("\n", 1)
+        rows = [json.loads(line) for line in transcript.split("\n")[1:]]
+        self.assertEqual([call["id"] for call in rows[1]["tool_calls"]], ["first", "second"])
+        self.assertEqual(rows[2:], messages[2:])
+        self.assertIn("There is no new user message", cue)
+
+        new_user = {"role": "user", "content": "Now compare both."}
+        followup, _, _ = V.flatten_messages(messages + [new_user])
+        self.assertTrue(followup.startswith(transcript + "\n"))
+        self.assertEqual(json.loads(followup.rsplit("\n", 1)[1]), new_user)
+
     def test_invalid_current_image_fails_but_old_remote_image_is_only_text(self):
         with self.assertRaises(V.AgentV3ImageError):
             V.build_task_body(ACCOUNT, {"messages": [
@@ -261,7 +283,7 @@ class FlattenAndBodyTests(unittest.TestCase):
         self.assertFalse(cfg["enable_core_memory"])
         self.assertTrue(cfg["disable_parallel_agent"])
         variables = json.loads(body["render_context"]["variables"])
-        self.assertEqual(variables["input"], "User: hello")
+        self.assertEqual(json.loads(variables["input"].split("\n", 1)[1]), messages[1])
         self.assertEqual(variables["agent_type"], "solo_agent")
         self.assertTrue(variables["is_solo_mode"])
         self.assertEqual(variables["custom_agent_prompt"], "Be brief.")
@@ -285,7 +307,7 @@ class FlattenAndBodyTests(unittest.TestCase):
         self.assertEqual(server["server_name"], "client")
         self.assertEqual(server["defer_loading_server_name"], "client")
         self.assertEqual([t["name"] for t in server["tools"]], ["weather", "calc"])
-        self.assertEqual(server["tools"][0]["full_label"], "client_weather")
+        self.assertEqual(server["tools"][0]["full_label"], "weather")
         self.assertEqual(server["tools"][0]["description"], "Weather lookup")
         self.assertIsInstance(server["tools"][0]["input_schema"], str)
         self.assertEqual(json.loads(server["tools"][0]["input_schema"]),
@@ -442,6 +464,146 @@ class OpenTaskTests(unittest.TestCase):
             json.loads(req.data.decode("ascii"))  # not plaintext JSON
 
 
+class ToolHistoryTests(unittest.TestCase):
+    def setUp(self):
+        V._TOOL_HISTORY.clear()
+        self.addCleanup(V._TOOL_HISTORY.clear)
+        self.messages = [{"role": "system", "content": "Keep this rule."},
+                         {"role": "user", "content": "Start the sequence."}]
+        self.tools = [{"type": "function", "function": {"name": "write"}}]
+        self.call = {"id": "c", "function_call": {"name": "DeferExecuteTool"}}
+        self.events = [
+            self.history("u", "user"),
+            ("thought", {"thought": "discovery", "reasoning_content": "lookup"}),
+            self.history("a", "assistant", tool_calls=[
+                {"id": "q", "function_call": {"name": "ToolSearch"}}]),
+            self.history("t", "tool", tool_call_id="q"),
+            ("thought", {"thought": "working", "reasoning_content": "dispatch"}),
+            ("tool_call", {"toolcall_id": "c", "tool_name": "run_mcp",
+                           "require_local_execution": True, "arguments": {
+                               "server_name": "client", "tool_name": "write", "args": {"v": 1}}}),
+            self.history("b", "assistant", tool_calls=[self.call]),
+            ("turn_completion", {"task_completion": False}),
+        ]
+
+    @staticmethod
+    def history(hid, role, **kw):
+        messages = json.dumps({"raw_messages": [dict(kw, role=role)]})
+        return "history", {"history_data": {"history_id": hid, "messages": messages}}
+
+    def build(self, messages=None, tools=None, account=ACCOUNT, model=MODEL, scope="key"):
+        turn = V.ToolTurn()
+        payload = {"messages": messages or self.messages, "tools": tools or self.tools}
+        body = V.build_task_body(account, payload, model, turn=turn, session_scope=scope)
+        return body, turn
+
+    def send(self, *streams):
+        body, turn = self.build()
+        streams = [FakeResponse(b"".join(sse(*e) for e in events)) for events in streams]
+        with mock.patch.object(V, "open_task", side_effect=streams) as op:
+            self.op = op
+            result = V.collect_chat(turn.open(ACCOUNT, json.dumps(body).encode(), timeout=7))
+        return result
+
+    def first_turn(self):
+        result = self.send(self.events)
+        self.assertEqual((result["content"], result["reasoning"]), ("working", ""))
+        self.assertEqual(result["finish_reason"], "tool_calls")
+        calls = result["tool_calls"]
+        self.assertEqual(calls[0]["function"]["name"], "write")
+        calls[0]["function"]["arguments"] = '{"v":1}'  # SDK re-serialization
+        self.messages += [{"role": "assistant", "content": "working", "tool_calls": calls},
+                          {"role": "tool", "tool_call_id": "c", "content": "OK"}]
+
+    def test_incremental_only_for_exact_prefix_and_call(self):
+        self.first_turn()
+        body, _ = self.build()
+        self.assertEqual(body["history_id_list"], ["u", "a", "t", "b"])
+        prompt = body["user_input"]["messages"][0]["text_content"]
+        self.assertNotIn("Start the sequence", prompt)
+        self.assertEqual(json.loads(prompt.split("\n")[1]), self.messages[-1])
+        self.assertEqual(body["raw_rules"][0]["content"], "Keep this rule.")
+        a = self.messages[-2]
+        changed = dict(a, tool_calls=[{"id": "c", "function": {"name": "write",
+                                                              "arguments": '{"v":2}'}}])
+        for kwargs in [
+            {"scope": "another"}, {"model": "other"}, {"account": dict(ACCOUNT, uid="other")},
+            {"tools": [dict(self.tools[0], function={"name": "write", "description": "new"})]},
+            {"messages": [dict(self.messages[0], content="Edited")] + self.messages[1:]},
+            {"messages": self.messages[:2] + [changed, self.messages[-1]]},
+            {"messages": self.messages[:2] + [dict(a, content="Edited"), self.messages[-1]]},
+            {"messages": self.messages[:-1] + [dict(self.messages[-1], tool_call_id="other")]},
+            {"messages": self.messages + [{"role": "user", "content": "New task"}]},
+        ]:
+            with self.subTest(kwargs=kwargs):
+                body, _ = self.build(**kwargs)
+                self.assertEqual(body["history_id_list"], [])
+                self.assertIn("Start the sequence", body["user_input"]["messages"][0]["text_content"])
+        with mock.patch.object(V.time, "monotonic", return_value=float("inf")):
+            self.assertEqual(self.build()[0]["history_id_list"], [])
+
+    def test_parallel_results_require_each_call_exactly_once(self):
+        events = self.events[:6] + [
+            ("tool_call", dict(self.events[5][1], toolcall_id="d")),
+            self.history("b", "assistant", tool_calls=[self.call, dict(self.call, id="d")]),
+            self.events[-1]]
+        result = self.send(events)
+        self.messages.append({"role": "assistant", "content": result["content"],
+                              "tool_calls": result["tool_calls"]})
+        for ids, match in [(("d", "c"), True), (("c",), False), (("c", "c"), False)]:
+            results = [{"role": "tool", "tool_call_id": i, "content": "ok"} for i in ids]
+            self.assertEqual(bool(self.build(self.messages + results)[0]["history_id_list"]), match)
+
+    def test_bad_history_or_incomplete_stream_cannot_seed_a_turn(self):
+        for index, replacement in [
+            (0, ("history", {"history_data": "bad"})),
+            (3, self.history("t", "tool", tool_call_id="other")),
+            (3, self.history("u", "tool", tool_call_id="q")),
+            (6, self.history("b", "assistant", tool_calls=[dict(self.call, id="other")])),
+            (7, ("turn_completion", {"finish_reason": "length"})),
+        ]:
+            events = self.events[:]
+            events[index] = replacement
+            self.send(events)
+            self.assertFalse(len(V._TOOL_HISTORY))
+        with mock.patch.object(V, "_HISTORY_LIMIT", 3):
+            self.send(self.events)
+        with self.assertRaises(V.AgentV3EmptyResponse):
+            self.send(self.events[:-1])
+        self.assertFalse(len(V._TOOL_HISTORY))
+
+    def test_expired_history_retries_once_before_output_only(self):
+        self.first_turn()
+        expired = ("error", {"code": 4000105})
+        ok = [("thought", {"thought": "done"}), ("turn_completion", {})]
+        self.assertEqual(self.send([expired], ok)["content"], "done")
+        first, second = [json.loads(c.args[1]) for c in self.op.call_args_list]
+        self.assertTrue(first["history_id_list"])
+        self.assertEqual(second["history_id_list"], [])
+        self.assertIn("Start the sequence", second["user_input"]["messages"][0]["text_content"])
+        self.assertEqual(first["conversation_id"], second["conversation_id"])
+        self.assertNotEqual(first["session_id"], second["session_id"])
+        with self.assertRaises(V.AgentV3RemoteError):
+            self.send([expired], [expired])
+        self.assertEqual(self.op.call_count, 2)
+        for stream in [[ok[0], expired], [("error", {"code": 4011})]]:
+            with self.assertRaises(V.AgentV3RemoteError):
+                self.send(stream)
+            self.assertEqual(self.op.call_count, 1)
+
+    def test_normal_answer_keeps_reasoning_and_long_answers_stream(self):
+        answer = [self.events[0], ("thought", {"reasoning_content": "r", "thought": "ok"}),
+                  self.history("a", "assistant"), ("turn_completion", {})]
+        result = self.send(answer)
+        self.assertEqual((result["reasoning"], result["content"]), ("r", "ok"))
+        def fragments():
+            yield self.events[0]
+            yield "thought", {"thought": "a" * 160}
+            self.fail("first chunk must not wait for turn_completion")
+        with mock.patch.object(V, "iter_events", return_value=fragments()):
+            self.assertEqual(next(V.iter_deltas(None, {"write"}))[0]["content"], "a" * 160)
+
+
 class DeltaParserTests(unittest.TestCase):
     def make_stream(self, events):
         return FakeResponse(b"".join(sse(name, obj) for name, obj in events))
@@ -489,7 +651,7 @@ class DeltaParserTests(unittest.TestCase):
                                                     "args": "+1\"}"})}),
             ("turn_completion", {"task_completion": True}),
         ]
-        deltas = list(V.iter_deltas(self.make_stream(events)))
+        deltas = list(V.iter_deltas(self.make_stream(events), allowed_names={"weather", "calc"}))
         call_deltas = [d for d, _r, _u in deltas if d and d.get("tool_calls")]
         self.assertEqual(len(call_deltas), 1)
         calls = call_deltas[0]["tool_calls"]
@@ -503,6 +665,8 @@ class DeltaParserTests(unittest.TestCase):
 
     def test_native_tool_call_and_parallel_order(self):
         events = [
+            ("tool_call", {"toolcall_id": "skip", "tool_name": "unlisted_probe",
+                           "arguments": {}}),
             ("tool_call", {"toolcall_id": "c1", "tool_name": "web_search",
                            "arguments": {"query": "x"}}),
             ("tool_call", {"toolcall_id": "c2", "tool_name": "run_mcp",
@@ -511,9 +675,10 @@ class DeltaParserTests(unittest.TestCase):
             ("token_usage", {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}),
             ("turn_completion", {"task_completion": True}),
         ]
-        deltas = list(V.iter_deltas(self.make_stream(events)))
+        deltas = list(V.iter_deltas(self.make_stream(events), allowed_names={"web_search", "weather"}))
         calls = next(d for d, _r, _u in deltas if d and d.get("tool_calls"))["tool_calls"]
         self.assertEqual([c["function"]["name"] for c in calls], ["web_search", "weather"])
+        self.assertEqual([c["index"] for c in calls], [0, 1])
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"query": "x"})
         self.assertEqual(json.loads(calls[1]["function"]["arguments"]), {"city": "Tokyo"})
         usage = [u for _d, _r, u in deltas if u][0]
@@ -531,6 +696,42 @@ class DeltaParserTests(unittest.TestCase):
         calls = next(d for d, _r, _u in deltas if d and d.get("tool_calls"))["tool_calls"]
         self.assertEqual(calls[0]["function"]["name"], "weather")
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"city": "Rome"})
+
+    def test_unlisted_tool_does_not_leave_a_tool_calls_finish(self):
+        events = [
+            ("thought", {"reasoning_content": "reasoning is separate"}),
+            ("thought", {"thought": "visible text"}),
+            ("tool_call", {"toolcall_id": "c1", "tool_name": "unlisted_probe", "arguments": {}}),
+            ("turn_completion", {"task_completion": True, "finish_reason": "tool_use"}),
+        ]
+        result = V.collect_chat(self.make_stream(events), allowed_names=set())
+        self.assertEqual(result["tool_calls"], [])
+        self.assertEqual(result["finish_reason"], "stop")
+        self.assertEqual(result["content"], "visible text")
+
+    def test_dispatch_collisions_resolve_only_client_side_calls(self):
+        names = {"Agent", "client_Agent"}
+        _, _, declared = V._tool_specs({"tools": [{"name": name} for name in names]})
+        self.assertEqual(set(declared), names)
+        def call(cid, name, server="client", local=True):
+            return "tool_call", {"toolcall_id": cid, "tool_name": "run_mcp",
+                                 "require_local_execution": local, "arguments": {
+                                     "server_name": server, "tool_name": name, "args": {}}}
+        result = V.collect_chat(self.make_stream([
+            ("tool_call", {"toolcall_id": "builtin", "tool_name": "Agent"}),
+            call("other", "Agent", server="other"), call("remote", "Agent", local=False),
+            call("first", "client_client_Agent"), call("second", "client_Agent"),
+            ("turn_completion", {})]), allowed_names=names)
+        self.assertEqual([(t["id"], t["function"]["name"]) for t in result["tool_calls"]],
+                         [("first", "Agent"), ("second", "client_Agent")])
+
+    def test_unlisted_tool_without_visible_output_is_not_an_empty_success(self):
+        events = [
+            ("tool_call", {"toolcall_id": "c1", "tool_name": "unlisted_probe", "arguments": {}}),
+            ("turn_completion", {"task_completion": True, "finish_reason": "tool_use"}),
+        ]
+        with self.assertRaises(V.AgentV3EmptyResponse):
+            V.collect_chat(self.make_stream(events), allowed_names={"lookup_probe"})
 
     def test_error_event_and_silent_empty_completion(self):
         stream = self.make_stream([("error", {"code": 4026, "message": "context too long"})])

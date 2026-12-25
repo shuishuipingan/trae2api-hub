@@ -308,10 +308,12 @@ def _build_agent_v3_body(account, payload, model_key, session_scope="",
                          explicit_session=None):
     """Build the create_agent_task body, uploading current-turn images as account."""
     scope = _agent_v3_effective_scope(session_scope, explicit_session, payload)
-    return trae_agent_v3.build_task_body(
+    turn = trae_agent_v3.ToolTurn()
+    body = trae_agent_v3.build_task_body(
         _account_view(account), payload, model_key,
         effort=_agent_v3_effort(payload, model_key),
-        session_scope=scope, explicit_session=explicit_session)
+        session_scope=scope, explicit_session=explicit_session, turn=turn)
+    return body, turn
 
 
 def _agent_v3_delta_stream(resp, allowed_names=None):
@@ -352,12 +354,12 @@ def _trae_agent_v3_chat_once(account, payload, model_key, timeout=180,
                              session_scope="", explicit_session=None):
     """Buffered agent-v3 turn for non-stream callers and /v1/agent/chat."""
     trae_accounts.ensure_personal_account(account)
-    body_obj = _build_agent_v3_body(account, payload, model_key,
-                                    session_scope=session_scope,
-                                    explicit_session=explicit_session)
+    body_obj, turn = _build_agent_v3_body(
+        account, payload, model_key, session_scope=session_scope,
+        explicit_session=explicit_session)
     body_bytes = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
     try:
-        resp = trae_agent_v3.open_task(_account_view(account), body_bytes, timeout=timeout)
+        resp = turn.open(_account_view(account), body_bytes, timeout=timeout)
     except urllib.error.HTTPError as exc:
         code = int(exc.code)
         try:
@@ -381,9 +383,8 @@ def _trae_agent_v3_chat_once(account, payload, model_key, timeout=180,
             raise UpstreamStatus(code, detail or ("agent-v3 HTTP %s" % code)) from exc
         raise RuntimeError("agent-v3 HTTP %s: %s" % (code, detail[:800])) from exc
     text, reasoning, calls, usage, finish = [], [], [], None, "stop"
-    allowed_names = _tool_names_from_payload(payload)
     try:
-        for delta, reason, counts in _agent_v3_delta_stream(resp, allowed_names=allowed_names):
+        for delta, reason, counts in _agent_v3_delta_stream(resp):
             if delta:
                 if "content" in delta:
                     text.append(delta["content"])
@@ -8876,9 +8877,9 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
                 # current account credentials in extra.auth_token (image
                 # uploads are cached per (uid, sha256), so repeat builds are cheap).
                 try:
-                    body_obj = _build_agent_v3_body(account, payload, model_key,
-                                                    session_scope=_scope_id,
-                                                    explicit_session=_raw_explicit)
+                    body_obj, turn = _build_agent_v3_body(
+                        account, payload, model_key, session_scope=_scope_id,
+                        explicit_session=_raw_explicit)
                 except trae_agent_v3.AgentV3Error as exc:
                     raise UpstreamStatus(400, str(exc)) from exc
                 except Exception as exc:               # noqa: BLE001
@@ -8895,8 +8896,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
                         session_key=_v5_session_key(payload, _scope_id, _raw_explicit),
                         timeout=180)
                 elif agent_v3:
-                    resp = trae_agent_v3.open_task(_account_view(account), body_bytes,
-                                                   timeout=180)
+                    resp = turn.open(_account_view(account), body_bytes, timeout=180)
                 elif solo_model:
                     resp = _open_solo_chat(account, body_bytes, timeout=180)
                 elif _trae_client is not None and hasattr(_trae_client, "open_chat"):
@@ -12131,12 +12131,11 @@ class Handler(BaseHTTPRequestHandler):
                         session_key=_v5_session_key(payload, usage_scope, raw_session_key),
                         timeout=180)
                 elif use_agent_v3:
-                    body_obj = _build_agent_v3_body(
+                    body_obj, turn = _build_agent_v3_body(
                         account, payload, model_key, session_scope=usage_scope,
                         explicit_session=raw_session_key)
                     body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
-                    upstream = trae_agent_v3.open_task(_account_view(account), body,
-                                                       timeout=180)
+                    upstream = turn.open(_account_view(account), body, timeout=180)
                 else:
                     body = json.dumps(_solo_body(payload, model_key,
                                                  session_scope=usage_scope,
@@ -12239,12 +12238,11 @@ class Handler(BaseHTTPRequestHandler):
                     log("agent-v3 4011 before output; rotating conversation_id and retrying",
                         level="WARN", tag="chat")
                     try:
-                        body_obj = _build_agent_v3_body(
+                        body_obj, turn = _build_agent_v3_body(
                             account, payload, model_key, session_scope=usage_scope,
                             explicit_session=raw_session_key)
                         body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
-                        upstream = trae_agent_v3.open_task(_account_view(account), body,
-                                                           timeout=180)
+                        upstream = turn.open(_account_view(account), body, timeout=180)
                         holder = {"requested_model": model, "solo_model": model_key,
                                   "account": account,
                                   "agent_v3_effort": (body_obj or {}).get(
@@ -13155,6 +13153,11 @@ class Handler(BaseHTTPRequestHandler):
                               allowed_names=_tool_names_from_payload(chat_req))
                 normalize_tools(chat_req)
                 holder["solo_model"] = solo_key
+                # _solo_response_tools already resolved any named choice to a
+                # namespace alias. Do not filter that alias by the original name.
+                if _agent_v3_enabled(solo_key) and isinstance(payload.get("tool_choice"), dict) \
+                        and payload["tool_choice"].get("type") in ("function", "custom"):
+                    chat_req.pop("tool_choice", None)
                 opener = partial(open_upstream, solo_model=solo_key)
             upstream, account, _ = opener(
                 chat_req, session_key=session_key, target_realm=req_realm,

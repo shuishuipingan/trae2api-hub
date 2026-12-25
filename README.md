@@ -477,7 +477,9 @@ TRAE_SOLO_MAX_TOTAL_IMAGE_BYTES=25165824
 
 - **能力**：1,000,000 上下文 / 128,000 最大输出 / 原生工具调用 / 图片输入；目录快照的 `context_window`、`max_output_tokens`、`supports_vision` 均按此声明。
 - **请求加密**：AES-256-GCM；`key = BASE_KEY` 前 8 字节与随机盐（`x-request-pin`）异或，`x-requested-at` 作为 AAD；请求体为 `base64(nonce || ciphertext || tag)`。纯 Python 实现，无额外依赖。
-- **工具**：OpenAI / Responses / Anthropic 声明的函数工具转换为 Trae `mcp_tool_list`（`server_name: client`，`full_label: client_<name>`）；上游 `run_mcp` 调用自动还原为原始工具名与参数。原生内置工具（如 `web_search`）原样透传。
+- **工具**：Chat Completions / Responses / Anthropic 声明的函数转换为 Trae `mcp_tool_list`。显示名优先沿用客户端原名，和 Trae 调度工具重名时才加前缀。Agent v3 的 `tool_call` 只转发本次声明、符合 `tool_choice` 且需要客户端执行的调用；兼容旧版 `client_<name>` 标签。
+- **工具续轮**：客户端仍须发送完整历史。仅当账号、调用方、会话、模型、工具定义、消息前缀和上次返回的工具调用都匹配，且末尾只有成套的工具结果时，才引用上游 `history_id_list` 并只发送新增结果。进程内最多缓存 256 条记录（摘要、上游历史 ID 和过期时间，有效期 30 分钟）。新用户消息、编辑历史、换账号或缓存未命中时，改用按角色和调用 ID 分行的完整对话。上游在生成前明确报历史失效（4000105）时，按完整对话重试一次。
+- **流式行为**：上游在生成后才标明 `ToolSearch` 和 `DeferExecuteTool` 阶段。工具请求收到历史帧后会暂存短开头，去除检索阶段的旁白和调度阶段的推理，保留工具调用和执行进度。后续帧到达时若已累计 160 个正文字、4096 个推理字符、1024 帧或约 2 秒，恢复直传。普通无工具请求不等待；已发出的文字不会撤回，也不按关键词改写回答。
 - **图片（多模态）**：只能放在 `user` 消息的 `image_url` 内联 data URI（PNG/JPEG/WebP/GIF）。网关按 `(uid, sha256)` 缓存上传结果，并只用执行任务的同一账号走官方三步上传（get_resource_upload_url → PUT 带 Content-CRC32 → commit_resource_upload_result）。
 - **本轮图片 vs 历史图片**：只把末尾连续 `role=user` 消息段内的图片视为本轮新图：保留 `[Image #N]` 标记并上传到 `user_input`。更早轮次、assistant/tool 消息中的图片只保留文字占位 `[历史图片（早前轮次已发过，本轮未重新附上）]`，不再上传、不再放进本轮 `user_input`。纯文字续轮不会重传旧图，工具结果回灌轮次同样不重传。
 - **禁用自动持久记忆**：请求固定 `enable_chat_memory_user_config=false`、`enable_cloud_memory_client_config=false`，避免大上下文时被 `obtain_context(chat_memory)` 挂起后静默 `task_completion=false`。
