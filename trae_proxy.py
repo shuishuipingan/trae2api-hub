@@ -335,7 +335,7 @@ def _agent_v3_delta_stream(resp, allowed_names=None):
         for item in trae_agent_v3.iter_deltas(resp, allowed_names=allowed_names):
             yield item
     except trae_agent_v3.AgentV3RemoteError as exc:
-        terminal = _terminal_provider_code(exc.code)
+        terminal = _terminal_provider_code(exc.code, getattr(exc, "message", ""))
         if terminal is not None:
             raise terminal from exc
         status, detail, _kind = trae_error_status(exc.code, exc.message)
@@ -411,11 +411,12 @@ def _trae_agent_v3_chat_once(account, payload, model_key, timeout=180,
                 usage = counts
             if reason:
                 finish = reason
-    except ProviderRateLimit:
+    except ProviderRateLimit as exc:
         if getattr(turn, "_4011_retried", False):
             # The stream already consumed its single rotated-conversation retry
             # inside _turn_events; do not retry again in the outer wrapper.
-            raise _AgentV3FinalRateLimit() from None
+            raise _AgentV3FinalRateLimit(
+                getattr(exc, "upstream_message", "")) from None
         raise
     finally:
         try:
@@ -1069,21 +1070,35 @@ class _SoloQuotaRetry(Exception):
         self.exc = exc
 
 
+def _is_trae_access_rejected(message):
+    """True for Trae CN's admission refusal, not a real rate limit.
+
+    Since 2026-12-26 the endpoint can answer 403 4011 with
+    "message":"access_rejected [U002]" when the request is missing mandatory
+    admission fields (X-Helios / X-Medusa headers, available_tool_list >= 10).
+    Cooling the account for this turns one protocol mistake into a pool-wide
+    outage (traework2api-panel#44), so keep it out of the cooldown path.
+    """
+    text = str(message or "").lower()
+    return "access_rejected" in text or "[u002]" in text
+
+
 class ProviderRateLimit(TerminalProviderError):
     """Trae 4011: upstream rate limit. Terminal for this request, brief account cooldown."""
 
     provider_code = 4011
 
-    def __init__(self):
+    def __init__(self, message=""):
+        self.upstream_message = str(message or "")
+        self.access_rejected = _is_trae_access_rejected(message)
         super().__init__(429, "Trae 4011: upstream rate limit; wait before retrying.")
 
 
 class _AgentV3FinalRateLimit(ProviderRateLimit):
     """4011 that already consumed the single rotated-conversation retry."""
 
-    def __init__(self):
-        TerminalProviderError.__init__(
-            self, 429, "Trae 4011: upstream rate limit; wait before retrying.")
+    def __init__(self, message=""):
+        super().__init__(message)
 
 
 class ProviderRisk(TerminalProviderError):
@@ -7758,11 +7773,11 @@ def _provider_risk_code(code):
     return None
 
 
-def _terminal_provider_code(code):
+def _terminal_provider_code(code, message=""):
     if (type(code) is int and code == 4008) or code == "4008":
         return ProviderQuota()
     if (type(code) is int and code == 4011) or code == "4011":
-        return ProviderRateLimit()
+        return ProviderRateLimit(message)
     risk_code = _provider_risk_code(code)
     return ProviderRisk(risk_code) if risk_code is not None else None
 
@@ -7772,9 +7787,12 @@ def _terminal_provider_from_payload(payload):
         return None
     code = payload.get("code")
     error = payload.get("error")
+    message = payload.get("message") or payload.get("msg") or ""
     if code in (None, "") and isinstance(error, dict):
         code = error.get("code")
-    return _terminal_provider_code(code)
+        if not message:
+            message = error.get("message") or ""
+    return _terminal_provider_code(code, message)
 
 
 def _terminal_provider_from_http_error(exc):
@@ -7806,7 +7824,7 @@ def _terminal_provider_from_http_error(exc):
         elif "rate limit" in low and (int(getattr(exc, "code", 0) or 0) == 429):
             # HTTP 429 from Trae can be 4008 or 4011; only mark 4011 when explicit.
             if "4011" in detail:
-                terminal = ProviderRateLimit()
+                terminal = ProviderRateLimit(detail)
     return terminal
 
 
@@ -8697,6 +8715,18 @@ def _note_provider_terminal(account, exc, model):
     note = getattr(account, "note_error", None)
     if cooldown is None or not callable(note):
         return
+    if getattr(exc, "access_rejected", False):
+        # Admission refusal (X-Helios/X-Medusa or available_tool_list) is not
+        # a rate limit: never cool the account for it. Cooling would turn one
+        # malformed request into a pool-wide 503 (traework2api-panel#44).
+        try:
+            log("account %s Trae 4011 admission rejection (no cooldown): %s"
+                % (str(getattr(account, "uid", ""))[:8],
+                   (getattr(exc, "upstream_message", "") or "")[:120]),
+                level="WARN", tag="chat")
+        except Exception:
+            pass
+        return
     if code == 4011:
         # Issue #42: repeated 4011s on the same account escalate the cooldown
         # (60s -> 120s -> 240s -> 480s -> 900s cap) instead of retrying every
@@ -8707,8 +8737,10 @@ def _note_provider_terminal(account, exc, model):
     try:
         note("Trae %s: %s" % (code, label), code=code, model=model,
              cooldown=cooldown)
-        log("account %s cooled %.0fs after Trae %s (%s)"
-            % (str(getattr(account, "uid", ""))[:8], cooldown, code, label),
+        _um = (getattr(exc, "upstream_message", "") or "").strip()
+        log("account %s cooled %.0fs after Trae %s (%s)%s"
+            % (str(getattr(account, "uid", ""))[:8], cooldown, code, label,
+               (" upstream=%r" % _um[:120]) if _um else ""),
             level="WARN", tag="chat")
     except Exception:
         pass
@@ -9176,7 +9208,8 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
             except Exception as exc:
                 exc_obj = exc
                 if isinstance(exc, getattr(_trae_client, "UpstreamError", ())):
-                    terminal = _terminal_provider_code(exc.code)
+                    terminal = _terminal_provider_code(
+                        exc.code, getattr(exc, "message", "") or "")
                 code, detail = trae_exc_code_detail(exc)
 
             if terminal is not None:
