@@ -600,5 +600,35 @@ class Issue39StickyConversationTests(unittest.TestCase):
             self.assertNotEqual(captured["session_scope"], "s1")
 
 
+class AccessRejected4011Tests(unittest.TestCase):
+    """Trae CN admission refusal must not cool the account."""
+
+    class _Account:
+        uid = "fixture-account"
+        fails = 0
+
+        def __init__(self):
+            self.note_error = mock.Mock()
+
+    def test_access_rejected_4011_is_not_cooled(self):
+        exc = P._terminal_provider_from_payload(
+            {"code": 4011, "message": "access_rejected [U002]"})
+        self.assertIsInstance(exc, P.ProviderAccessRejected)
+        self.assertEqual((exc.status, exc.provider_code), (403, 4011))
+        acct = self._Account()
+        P._note_provider_terminal(acct, exc, "deepseek-v4.1-flash-1214")
+        acct.note_error.assert_not_called()
+
+    def test_plain_4011_still_cools(self):
+        for message in ("rate limit exceeded", "rate limit [U002]", "access_rejected [U003]"):
+            with self.subTest(message=message):
+                exc = P._terminal_provider_from_payload({"code": 4011, "message": message})
+                self.assertIsInstance(exc, P.ProviderRateLimit)
+                self.assertEqual((exc.status, exc.provider_code), (429, 4011))
+                acct = self._Account()
+                P._note_provider_terminal(acct, exc, "deepseek-v4.1-flash-1214")
+                acct.note_error.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

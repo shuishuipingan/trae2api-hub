@@ -252,6 +252,9 @@ class FlattenAndBodyTests(unittest.TestCase):
         self.assertEqual(headers["X-Uid"], "1001")
         self.assertEqual(headers["X-Device-Id"], "123456789012345")
         self.assertEqual(headers["Authorization"], "Cloud-IDE-JWT tok")
+        # Trae CN 2026-12-26 起对 create_agent_task 校验这两个头，缺一即 4011
+        self.assertTrue(headers.get("X-Helios"))
+        self.assertTrue(headers.get("X-Medusa"))
 
     def test_body_fields_effort_system_and_memory_flags(self):
         messages = [
@@ -313,7 +316,10 @@ class FlattenAndBodyTests(unittest.TestCase):
         self.assertEqual(json.loads(server["tools"][0]["input_schema"]),
                          tools[0]["function"]["parameters"])
         self.assertEqual(body["mcp_tool_name"], {"client": ["weather", "calc"]})
-        self.assertEqual(body["available_tool_list"], [])
+        # Trae CN 2026-12-26 起要求 available_tool_list >= 10 项；网关补 16 个占位槽
+        self.assertEqual(len(body["available_tool_list"]), 16)
+        self.assertTrue(all(str(x).startswith("__trae_client_tool_slot_")
+                            for x in body["available_tool_list"]))
         # tool_choice none strips tools
         body_none = V.build_task_body(ACCOUNT, dict(payload, tool_choice="none"), MODEL,
                                       uploader=lambda *a: "x")
