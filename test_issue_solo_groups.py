@@ -2,6 +2,7 @@
 """Offline SOLO routing fixtures; run with python -m unittest test_issue_solo_groups."""
 import http.client
 from http.server import ThreadingHTTPServer
+from itertools import product
 import io
 import json
 import os
@@ -11,6 +12,7 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+from urllib.error import HTTPError
 
 import trae_proxy as P
 
@@ -337,6 +339,121 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
                     self.assertIn("国内版", body)
         self.pool.pick.assert_not_called()
         self.assertEqual(self.requests, [])
+
+    def test_u002_stops_without_reopening_or_cooling_other_models(self):
+        account = self.pool.accounts[0]
+        self.pool.pick.return_value = account
+        self.addCleanup(P._clear_solo_v3_fallback, account)
+        denial = {"code": 4011, "message": "access_rejected [U002]"}
+        paths = (("/v1/chat/completions", False), ("/v1/chat/completions", True),
+                 ("/v1/agent/chat", False), ("/v1/responses", False))
+        models = ("glm-5.3", "deepseek-v4.1-flash-1214")
+        for model, (path, stream), wire in product(models, paths, ("http", "sse", "nested")):
+            with self.subTest(model=model, path=path, stream=stream, wire=wire):
+                P._clear_solo_v3_fallback(account)
+
+                def refused(*args, **kwargs):
+                    if wire == "http":
+                        raise HTTPError("https://fixture.invalid/", 403, "Forbidden",
+                                        {}, io.BytesIO(json.dumps(denial).encode()))
+                    obj = denial if wire == "sse" else {"error": dict(denial, code="4011")}
+                    return io.BytesIO(b"event: error\n" + solo_frames(obj))
+
+                with mock.patch.object(P, "_open_solo_chat", side_effect=refused) as solo, \
+                        mock.patch.object(P.trae_agent_v3, "open_task", side_effect=refused) as v3, \
+                        mock.patch.object(P, "trae_refresh_account") as refresh, \
+                        mock.patch.object(P, "_rotate_agent_v3_conversation") as rotate:
+                    fields = {"input": "hi"} if path == "/v1/responses" else {}
+                    status, body = self.post(path, model, stream=stream, **fields)
+                self.assertEqual(status, 403, body)
+                error = json.loads(body)["error"]
+                self.assertEqual((error["code"], error["type"]), (4011, "access_rejected"))
+                self.assertIn("[U002]", error["message"])
+                self.assertEqual((solo.call_count, v3.call_count),
+                                 (1, 0) if model == "glm-5.3" else (0, 1))
+                refresh.assert_not_called()
+                rotate.assert_not_called()
+                self.assertFalse(P._solo_v3_fallback_active(account))
+                self.assertTrue(account.ready("minimax-m4"))
+                # As in wait_closed(), the server's finally may follow the last byte.
+                deadline = time.monotonic() + 2
+                while account.inflight and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                self.assertEqual((account.fails, account.inflight), (0, 0))
+        P.record_usage.assert_not_called()
+
+    def test_u002_stops_after_expired_tool_history(self):
+        account = self.pool.accounts[0]
+        self.pool.pick.return_value = account
+        model = "deepseek-v4.1-flash-1214"
+        fn = {"name": "lookup", "arguments": "{}"}
+        messages = MESSAGES + [
+            {"role": "assistant", "tool_calls": [{"id": "c", "type": "function", "function": fn}]},
+            {"role": "tool", "tool_call_id": "c", "content": "OK"}]
+        tools = [{"type": "function", "function": {"name": "lookup"}}]
+        denial = {"code": "4011", "msg": "access_rejected [U002]"}
+        for stream, wire in product((False, True), ("http", "sse", "data")):
+            with self.subTest(stream=stream, wire=wire):
+                expired = io.BytesIO(b"event: error\n" + solo_frames({"code": 4000105}))
+                if wire == "http":
+                    denied = HTTPError("https://fixture.invalid/", 403, "Forbidden",
+                                       {}, io.BytesIO(json.dumps(denial).encode()))
+                else:
+                    prefix = b"event: error\n" if wire == "sse" else b""
+                    denied = io.BytesIO(prefix + solo_frames({"error": denial}))
+                with mock.patch.object(P.trae_agent_v3._TOOL_HISTORY, "get",
+                                       return_value=(time.monotonic() + 60, ("u", "a"))), \
+                        mock.patch.object(P.trae_agent_v3, "open_task", side_effect=[expired, denied]) as op, \
+                        mock.patch.object(P, "_rotate_agent_v3_conversation") as rotate, \
+                        mock.patch.object(P, "trae_refresh_account") as refresh:
+                    status, body = self.post("/v1/chat/completions", model, stream=stream,
+                                             messages=messages, tools=tools)
+                self.assertEqual([json.loads(c.args[1])["history_id_list"]
+                                  for c in op.call_args_list], [["u", "a"], []])
+                self.assertEqual(status, 403, body)
+                error = json.loads(body)["error"]
+                self.assertEqual((error["code"], error["type"]), (4011, "access_rejected"))
+                self.assertIn("[U002]", error["message"])
+                rotate.assert_not_called()
+                refresh.assert_not_called()
+                self.assertTrue(wait_closed(expired) and wait_closed(denied))
+                self.assertEqual(account.fails, 0)
+                self.assertTrue(account.ready("minimax-m4"))
+        P.record_usage.assert_not_called()
+
+    def test_u002_closes_rotated_stream_without_a_third_request(self):
+        limit = io.BytesIO(b"event: error\n" + solo_frames({"code": 4011, "message": "rate limit"}))
+        denied = io.BytesIO(b"event: error\n" + solo_frames(
+            {"code": 4011, "message": "access_rejected [U002]"}))
+        with mock.patch.object(P.trae_agent_v3, "open_task", side_effect=[limit, denied]) as op, \
+                mock.patch.object(P, "_rotate_agent_v3_conversation", return_value=True) as rotate:
+            status, body = self.post("/v1/chat/completions", "deepseek-v4.1-flash-1214")
+        self.assertEqual(status, 403, body)
+        self.assertEqual(json.loads(body)["error"]["type"], "access_rejected")
+        self.assertEqual(op.call_count, 2)
+        rotate.assert_called_once()
+        self.assertTrue(wait_closed(limit))
+        self.assertTrue(wait_closed(denied))
+
+    def test_stream_fallback_pins_only_on_success(self):
+        self.addCleanup(P._clear_solo_v3_fallback, ACCOUNT)
+        self.frames = solo_frames({"code": 4011, "message": "rate limit"})
+        ok = (b'event: thought\ndata: {"thought":"OK"}\n\n'
+              b'event: turn_completion\ndata: {"task_completion":true}\n\n')
+        for path, success in product(("/v1/chat/completions", "/v1/responses"), (False, True)):
+            with self.subTest(path=path, success=success):
+                P._clear_solo_v3_fallback(ACCOUNT)
+                denied = HTTPError("https://fixture.invalid/", 403, "Forbidden", {},
+                                   io.BytesIO(b'{"code":4011,"message":"access_rejected [U002]"}'))
+                with mock.patch.object(P.trae_agent_v3, "open_task",
+                                       side_effect=[io.BytesIO(ok) if success else denied]) as v3:
+                    fields = {"input": "hi"} if path == "/v1/responses" else {}
+                    status, body = self.post(path, "glm-5.3", stream=True, **fields)
+                # Responses starts SSE before reading the upstream's first event.
+                self.assertEqual(status, 200 if success or path == "/v1/responses" else 403, body)
+                self.assertIn("OK" if success else "[U002]", body)
+                self.assertEqual(P._solo_v3_fallback_active(ACCOUNT), success)
+                v3.assert_called_once()
 
     def test_legacy_solo_4011_falls_back_to_agent_v3(self):
         """Issue #41: legacy llm_utils_chat 4011 retries over agent-v3; a second

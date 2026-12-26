@@ -335,7 +335,7 @@ def _agent_v3_delta_stream(resp, allowed_names=None):
         for item in trae_agent_v3.iter_deltas(resp, allowed_names=allowed_names):
             yield item
     except trae_agent_v3.AgentV3RemoteError as exc:
-        terminal = _terminal_provider_code(exc.code)
+        terminal = _terminal_provider_code(exc.code, exc.message)
         if terminal is not None:
             raise terminal from exc
         status, detail, _kind = trae_error_status(exc.code, exc.message)
@@ -591,7 +591,13 @@ def _solo_v3_fallback_open(account, payload, model_key, usage_scope="",
         account, payload, model_key, session_scope=usage_scope,
         explicit_session=explicit_session)
     body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
-    resp = turn.open(_account_view(account), body, timeout=timeout)
+    try:
+        resp = turn.open(_account_view(account), body, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        terminal = _terminal_provider_from_http_error(exc)
+        if terminal is not None:
+            raise terminal from exc
+        raise
     holder = {"requested_model": str(payload.get("model") or model_key),
               "solo_model": model_key, "account": account,
               "agent_v3_effort": body_obj.get("reasoning_effort_level"),
@@ -1067,6 +1073,15 @@ class _SoloQuotaRetry(Exception):
     def __init__(self, exc):
         super(_SoloQuotaRetry, self).__init__(getattr(exc, "detail", "quota exhausted"))
         self.exc = exc
+
+
+class ProviderAccessRejected(TerminalProviderError):
+    """Explicit access denial, independent of account quota or token validity."""
+
+    provider_code = 4011
+
+    def __init__(self):
+        super().__init__(403, "Trae 4011: access_rejected [U002]")
 
 
 class ProviderRateLimit(TerminalProviderError):
@@ -7363,6 +7378,8 @@ def trae_exc_code_detail(exc):
     code = getattr(exc, "code", None)
     status = getattr(exc, "status", None)
     message = getattr(exc, "message", "") or str(exc)
+    if trae_agent_v3.is_u002(code, message):
+        return 403, ProviderAccessRejected().detail
     if isinstance(code, int) and code in TRAE_ERROR_MAP:
         http_status, kind = TRAE_ERROR_MAP[code]
         return http_status, "trae %s %s: %s" % (code, kind,
@@ -7455,8 +7472,7 @@ class _SoloV3FallbackResponse(object):
             head.append(raw)
             if s.startswith("data:"):
                 obj = _trae_json_or_none(s[5:].strip())
-                if isinstance(obj, dict) and str(obj.get("code")) == "4011":
-                    refused = True
+                refused = isinstance(_terminal_provider_from_payload(obj), ProviderRateLimit)
                 break
         if refused:
             try:
@@ -7738,6 +7754,8 @@ def trae_error_status(code, message="", error=""):
 
     detail 里带 kind 与原始文案，供客户端错误消息和日志展示。
     """
+    if trae_agent_v3.is_u002(code, message or error):
+        return 403, ProviderAccessRejected().detail, "access_rejected"
     try:
         code_i = int(code)
     except (TypeError, ValueError):
@@ -7758,10 +7776,12 @@ def _provider_risk_code(code):
     return None
 
 
-def _terminal_provider_code(code):
+def _terminal_provider_code(code, message=""):
     if (type(code) is int and code == 4008) or code == "4008":
         return ProviderQuota()
     if (type(code) is int and code == 4011) or code == "4011":
+        if trae_agent_v3.is_u002(code, message):
+            return ProviderAccessRejected()
         return ProviderRateLimit()
     risk_code = _provider_risk_code(code)
     return ProviderRisk(risk_code) if risk_code is not None else None
@@ -7770,34 +7790,22 @@ def _terminal_provider_code(code):
 def _terminal_provider_from_payload(payload):
     if not isinstance(payload, dict):
         return None
-    code = payload.get("code")
-    error = payload.get("error")
-    if code in (None, "") and isinstance(error, dict):
-        code = error.get("code")
-    return _terminal_provider_code(code)
+    return _terminal_provider_code(*trae_agent_v3.error_fields(payload))
 
 
 def _terminal_provider_from_http_error(exc):
     """Read a bounded HTTPError body once and map Trae 4008/4011/risk codes."""
     if not isinstance(exc, urllib.error.HTTPError):
         return None
-    raw = b""
-    if not getattr(exc, "_trae_body_read", False):
-        try:
+    # Streaming SOLO checks for fallback before the outer HTTP handler runs.
+    if hasattr(exc, "_trae_terminal"):
+        return exc._trae_terminal
+    try:
+        with exc:
             raw = exc.read(64 * 1024)
-        except Exception:
-            raw = b""
-        try:
-            exc._trae_body_read = True
-        except Exception:
-            pass
-        detail = raw[:800].decode("utf-8", "replace")
-        try:
-            exc.trae_detail = detail
-        except Exception:
-            pass
-    else:
-        detail = getattr(exc, "trae_detail", "") or ""
+    except Exception:
+        raw = b""
+    detail = exc.trae_detail = raw[:800].decode("utf-8", "replace")
     terminal = _terminal_provider_from_payload(_trae_json_or_none(raw)) if raw else None
     if terminal is None:
         low = detail.lower()
@@ -7807,6 +7815,7 @@ def _terminal_provider_from_http_error(exc):
             # HTTP 429 from Trae can be 4008 or 4011; only mark 4011 when explicit.
             if "4011" in detail:
                 terminal = ProviderRateLimit()
+    exc._trae_terminal = terminal
     return terminal
 
 
@@ -8644,7 +8653,9 @@ def _to_int_status(status):
 
 def _upstream_status_message(exc):
     if isinstance(exc, TerminalProviderError):
-        if isinstance(exc, ProviderRisk):
+        if isinstance(exc, ProviderAccessRejected):
+            kind = "access_rejected"
+        elif isinstance(exc, ProviderRisk):
             kind = "risk_control"
         elif isinstance(exc, ProviderRateLimit):
             kind = "rate_limited"
@@ -8688,6 +8699,10 @@ def _unbind_pool_session(session_key):
 def _note_provider_terminal(account, exc, model):
     """Record account state for a terminal business refusal; never rotate."""
     if account is None:
+        return
+    if isinstance(exc, ProviderAccessRejected):
+        # A refusal on one route says nothing about the other models' availability.
+        log("%s on '%s'; request stopped" % (exc.detail, model), level="WARN", tag="chat")
         return
     if isinstance(exc, ProviderRisk):
         _note_provider_risk(account, exc, model)
@@ -9129,17 +9144,13 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
                     resp = _open_solo_chat(account, body_bytes, timeout=180)
                     if _solo_v3_fallback_eligible(model_key):
                         def _v3_fallback(_acc=account, _mk=model_key):
-                            _mark_solo_v3_fallback(_acc, reason="4011")
-                            _b, _turn = _build_agent_v3_body(
-                                _acc, payload, _mk, session_scope=_scope_id,
-                                explicit_session=_raw_explicit)
-                            _raw = json.dumps(_b, ensure_ascii=False).encode("utf-8")
-                            _fresh = _turn.open(_account_view(_acc), _raw, timeout=180)
+                            _fresh, _holder = _solo_v3_fallback_open(
+                                _acc, payload, _mk, _scope_id, _raw_explicit)
                             if usage_ctx is not None:
                                 usage_ctx["solo_transport"] = "agent_v3"
-                                usage_ctx["effort"] = (_b.get("reasoning_effort_level")
+                                usage_ctx["effort"] = (_holder.get("agent_v3_effort")
                                                        or usage_ctx.get("effort"))
-                            return _fresh, _turn
+                            return _fresh, _holder["agent_v3_turn"]
                         resp = _SoloV3FallbackResponse(resp, _v3_fallback)
                 elif _trae_client is not None and hasattr(_trae_client, "open_chat"):
                     resp = trae_open_chat(account, realm, body_obj, timeout=600)
@@ -9176,7 +9187,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
             except Exception as exc:
                 exc_obj = exc
                 if isinstance(exc, getattr(_trae_client, "UpstreamError", ())):
-                    terminal = _terminal_provider_code(exc.code)
+                    terminal = _terminal_provider_code(exc.code, exc.message)
                 code, detail = trae_exc_code_detail(exc)
 
             if terminal is not None:
@@ -9525,6 +9536,9 @@ def iter_inner_sse(resp, holder=None, allowed_names=None):
                     yield frame(delta, finish, usage)
             except (OSError, http.client.HTTPException, ValueError, TypeError) as exc:
                 raise UpstreamStatus(502, "agent-v3 stream interrupted: %s" % exc) from exc
+            # Only remember a fallback that actually completed successfully.
+            if getattr(resp, "agent_v3_transport", False) or holder.get("solo_v3_fallback"):
+                _mark_solo_v3_fallback(holder.get("account"))
             return
         try:
             for delta, finish, usage in _solo_deltas(resp):
@@ -12375,6 +12389,7 @@ class Handler(BaseHTTPRequestHandler):
         if payload.get("stream") and str(getattr(self, "path", "")).split("?", 1)[0] in (
                 "/v1/chat/completions", "/chat/completions"):
             body_obj = None
+            solo_v3_fallback = False
             try:
                 trae_accounts.ensure_personal_account(account)
                 if use_v5:
@@ -12400,8 +12415,8 @@ class Handler(BaseHTTPRequestHandler):
                         if (isinstance(_term, ProviderRateLimit)
                                 and _solo_v3_fallback_eligible(model_key)):
                             # Issue #41: legacy llm_utils_chat can refuse with an
-                            # HTTP-level 4011 too; pin account and use agent-v3.
-                            _mark_solo_v3_fallback(account, reason="4011")
+                            # HTTP-level 4011 too. Pin only after a successful stream.
+                            solo_v3_fallback = True
                             use_agent_v3 = True
                             body_obj, turn = _build_agent_v3_body(
                                 account, payload, model_key, session_scope=usage_scope,
@@ -12455,6 +12470,7 @@ class Handler(BaseHTTPRequestHandler):
                 holder["v5_transport"] = True
             if use_agent_v3:
                 holder["agent_v3_transport"] = True
+                holder["solo_v3_fallback"] = solo_v3_fallback
                 holder["agent_v3_effort"] = (body_obj or {}).get("reasoning_effort_level")
 
             def _http_error(exc):
@@ -12501,21 +12517,13 @@ class Handler(BaseHTTPRequestHandler):
                     # Issue #41: Trae CN's legacy llm_utils_chat refuses some
                     # healthy accounts with 4011 on every model/function while
                     # the agent task channel still answers them (magpie onV3).
-                    # Pin this account to agent-v3 and retry the same request.
-                    _mark_solo_v3_fallback(account, reason="4011")
                     use_agent_v3 = True
                     try:
                         trae_accounts.ensure_personal_account(account)
-                        body_obj, turn = _build_agent_v3_body(
-                            account, payload, model_key, session_scope=usage_scope,
-                            explicit_session=raw_session_key)
-                        body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
-                        upstream = trae_hold_slot(
-                            account, turn.open(_account_view(account), body, timeout=180))
-                        holder = {"requested_model": model, "solo_model": model_key,
-                                  "account": account, "agent_v3_transport": True,
-                                  "agent_v3_effort": (body_obj or {}).get(
-                                      "reasoning_effort_level")}
+                        fresh, holder = _solo_v3_fallback_open(
+                            account, payload, model_key, usage_scope, raw_session_key)
+                        upstream = trae_hold_slot(account, fresh)
+                        holder["solo_v3_fallback"] = True
                         frames = iter_inner_sse(upstream, holder=holder)
                         first = next(frames)
                     except StopIteration:
