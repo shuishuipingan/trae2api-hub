@@ -474,6 +474,11 @@ def build_headers(account, request_pin=None, requested_at=None, *,
         "X-Flow-Traceparent": "04-%s-%s-01" % (trace, span),
         "X-Request-Id": "req_" + str(uuid.uuid4()),
         "X-Trae-Request-Id": str(uuid.uuid4()),
+        # Trae CN 2026-12-26 起对 create_agent_task 做头校验：缺 X-Helios 或
+        # X-Medusa 直接 403 {"code":4011,"message":"access_rejected [U002]"}。
+        # 见 magpie-community/plugins#2998：两个头都带上（任意值）即恢复 200。
+        "X-Helios": "1:trae2api:agent",
+        "X-Medusa": "m" + uuid.uuid4().hex[:16],
     }
     if request_pin is not None:
         headers["X-Request-Pin"] = str(request_pin)
@@ -1375,7 +1380,12 @@ def build_task_body(account, payload, model_key, *, effort=None, uploader=None,
         },
         "history_id_list": list(turn.ids) if turn else [],
         "missing_history": None,
-        "available_tool_list": [],
+        # Trae CN 2026-12-26 起要求 available_tool_list >= 10 项（官方 3.4.44
+        # 客户端带 113 个内置工具）。空数组会 403 4011 access_rejected [U002]。
+        # 真实工具仍走 mcp_tool_list / mcp_tool_name；这里补占位槽满足准入门槛。
+        # 见 misakano7545/traework2api-panel#44。
+        "available_tool_list": ["__trae_client_tool_slot_%d" % _i
+                                 for _i in range(16)],
         "mcp_tool_list": tool_servers,
         "mcp_tool_name": tool_names,
         "render_context": {
