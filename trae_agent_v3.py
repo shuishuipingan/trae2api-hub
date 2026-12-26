@@ -27,6 +27,7 @@ import base64
 import datetime
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
@@ -38,6 +39,7 @@ import urllib.request
 import uuid
 import zlib
 from collections import OrderedDict
+from contextlib import closing
 
 AGENT_V3_ORIGIN = "https://api5-normal.mchost.guru"
 TASK_PATH = "/api/agent/v3/create_agent_task"
@@ -1506,17 +1508,49 @@ def iter_events(resp):
         yield item
 
 
-def _stream_error_code(event, data):
-    if event not in ("error", "") or not isinstance(data, dict):
-        return None
-    err = data.get("error") if isinstance(data.get("error"), dict) else {}
-    code = data.get("code", err.get("code"))
-    return None if code is None else str(code)
+def error_fields(data):
+    """Read the business code and message from a flat or nested Trae error."""
+    error = data.get("error")
+    nested = error if isinstance(error, dict) else {}
+    code = data.get("code")
+    if code in (None, ""):
+        code = nested.get("code")
+    message = (data.get("message") or data.get("msg") or nested.get("message")
+               or nested.get("msg") or (error if isinstance(error, str) else ""))
+    return code, message
+
+
+def is_u002(code, message):
+    """4011 also covers explicit access denials, which must never be replayed."""
+    return (str(code) == "4011" and isinstance(message, str)
+            and bool(re.match(r"\s*access_rejected\s*\[U002\](?:\s|$)", message, re.I)))
+
+
+def _open_turn_retry(opener, *, history=False):
+    """Preserve explicit denials on either retry, before HTTPError becomes a transport error."""
+    try:
+        return opener()
+    except urllib.error.HTTPError as exc:
+        raw = b""
+        try:
+            with exc:
+                raw = exc.read(64 * 1024)
+            obj = json.loads(raw.decode("utf-8", "replace"))
+        except (OSError, ValueError, http.client.HTTPException):
+            obj = {}
+        code, message = error_fields(obj if isinstance(obj, dict) else {})
+        if history and not is_u002(code, message):
+            raise  # Preserve the history retry's handling of other HTTP failures.
+        if code in (None, 0, "0"):
+            code = exc.code
+        message = message or raw[:200].decode("utf-8", "replace")
+        raise AgentV3RemoteError(code, str(message)[:300]) from exc
 
 
 def _turn_events(resp, turn):
     """Retry an expired provider history (4000105) or stuck conversation (4011) once.
 
+    Explicit U002 denials stop immediately on the original stream and both retries.
     Both retries happen strictly before any model delta reaches the caller:
     - 4000105 (history invalid): falls back to the full transcript.
     - 4011 before any client-visible delta: calls /api/agent/v3/interrupt for
@@ -1525,69 +1559,49 @@ def _turn_events(resp, turn):
       A second 4011 (or any 4011 after output started) is yielded to the caller
       unchanged so upstream rate limits are surfaced instead of amplified.
     """
-    cur = resp
-    while True:
-        restarted = False
-        for event, data in iter_events(cur):
-            code = _stream_error_code(event, data)
-            if turn and turn.retry:
-                if code == "4000105":
-                    retry, turn.retry = turn.retry, None
-                    turn.ids.clear()
-                    with retry() as fresh:
-                        yield from iter_events(fresh)
-                    return
-                if event in ("history", "thought", "tool_call", "message", "output",
-                             "token_usage", "turn_completion", "done", "chat_done"):
-                    turn.retry = None
-            if turn and isinstance(data, dict) and event == "task_created":
-                tid = data.get("task_id")
-                if isinstance(tid, str) and tid.strip():
-                    turn.task_id = tid.strip()
-            if (turn and code == "4011" and not turn.saw_visible
-                    and not turn._4011_retried and callable(turn._retry_4011_open)):
-                turn._4011_retried = True
-                old_tid, turn.task_id = turn.task_id, None
-                turn._interrupt_sent = False
-                if old_tid:
-                    try:
-                        interrupt_task(turn.account, old_tid)
-                    except Exception:                      # noqa: BLE001
-                        pass
+    for event, data in iter_events(resp):
+        code = None
+        if event in ("error", "") and isinstance(data, dict):
+            wire_code, message = error_fields(data)
+            if is_u002(wire_code, message):
+                raise AgentV3RemoteError(wire_code, message)
+            code = str(wire_code)
+        if turn and turn.retry:
+            if code == "4000105":
+                retry, turn.retry = turn.retry, None
                 turn.ids.clear()
-                turn.prefix = None
-                turn.next_role = "user"
-                turn.last_calls = []
-                turn.pending = set()
-                turn.finished = False
+                with closing(_open_turn_retry(retry, history=True)) as fresh:
+                    # Check the replacement stream for U002 without enabling another retry.
+                    yield from _turn_events(fresh, turn=None)
+                return
+            if event in ("history", "thought", "tool_call", "message", "output",
+                         "token_usage", "turn_completion", "done", "chat_done"):
+                turn.retry = None
+        if turn and isinstance(data, dict) and event == "task_created":
+            tid = data.get("task_id")
+            if isinstance(tid, str) and tid.strip():
+                turn.task_id = tid.strip()
+        if (turn and code == "4011" and not turn.saw_visible
+                and not turn._4011_retried and callable(turn._retry_4011_open)):
+            turn._4011_retried = True
+            old_tid, turn.task_id = turn.task_id, None
+            turn._interrupt_sent = False
+            if old_tid:
                 try:
-                    cur = turn._retry_4011_open()
-                except urllib.error.HTTPError as exc:
-                    raw = b""
-                    try:
-                        raw = exc.read(64 * 1024)
-                    except Exception:                      # noqa: BLE001
-                        pass
-                    finally:
-                        try:
-                            exc.close()
-                        except Exception:                  # noqa: BLE001
-                            pass
-                    obj = {}
-                    try:
-                        obj = json.loads(raw.decode("utf-8", "replace"))
-                    except Exception:                      # noqa: BLE001
-                        obj = {}
-                    code2 = obj.get("code") if isinstance(obj, dict) else None
-                    msg2 = (obj.get("message") if isinstance(obj, dict) else "") or raw[:200].decode("utf-8", "replace")
-                    if code2 not in (None, 0, "0"):
-                        raise AgentV3RemoteError(code2, str(msg2)[:300]) from exc
-                    raise AgentV3RemoteError(exc.code, str(msg2)[:300]) from exc
-                restarted = True
-                break
-            yield event, data
-        if not restarted:
+                    interrupt_task(turn.account, old_tid)
+                except Exception:                      # noqa: BLE001
+                    pass
+            turn.ids.clear()
+            turn.prefix = None
+            turn.next_role = "user"
+            turn.last_calls = []
+            turn.pending = set()
+            turn.finished = False
+            # The caller owns the original response. This retry owns its stream.
+            with closing(_open_turn_retry(turn._retry_4011_open)) as fresh:
+                yield from _turn_events(fresh, turn)
             return
+        yield event, data
 
 
 def _history_step(data):
