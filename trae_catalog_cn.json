@@ -775,8 +775,6 @@
     ],
     "default": 1000000
    },
-   "solo_transport": "agent_v3",
-   "solo_function": "solo_agent",
    "is_new": false,
    "is_beta": false,
    "core_memory_enable_type": "Disable",
@@ -948,8 +946,6 @@
     "solo_agent",
     "solo_agent_remote"
    ],
-   "solo_transport": "agent_v3",
-   "solo_function": "solo_agent",
    "context_window": 1000000,
    "context_window_max": 1000000,
    "thinking": {

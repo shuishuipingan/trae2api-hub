@@ -18,6 +18,30 @@ MODEL = "deepseek-v4.1-flash-1214"
 ALIAS = "DeepSeek-V4.1-Flash-1214"
 PNG = "data:image/png;base64," + base64.b64encode(b"CURRENT-PNG").decode()
 
+_V5_DISABLE_SAVED = None
+_AGENT_V3_PIN = None
+
+
+def setUpModule():
+    # deepseek-v4.1-flash-1214 defaults to v5/generate; agent-v3 is exercised
+    # here by pinning the model to that adapter with v5 switched off.
+    global _V5_DISABLE_SAVED, _AGENT_V3_PIN
+    _V5_DISABLE_SAVED = os.environ.get("TRAE_V5_DISABLE")
+    os.environ["TRAE_V5_DISABLE"] = "1"
+    _AGENT_V3_PIN = mock.patch.object(P, "AGENT_V3_MODELS", {MODEL})
+    _AGENT_V3_PIN.start()
+
+
+def tearDownModule():
+    global _AGENT_V3_PIN
+    if _AGENT_V3_PIN is not None:
+        _AGENT_V3_PIN.stop()
+        _AGENT_V3_PIN = None
+    if _V5_DISABLE_SAVED is None:
+        os.environ.pop("TRAE_V5_DISABLE", None)
+    else:
+        os.environ["TRAE_V5_DISABLE"] = _V5_DISABLE_SAVED
+
 
 class FakeResponse(io.BytesIO):
     def __init__(self, body=b""):
@@ -138,6 +162,8 @@ class ChatAdapterTests(unittest.TestCase):
             ])
 
         with mock.patch.object(P.trae_accounts, "ensure_personal_account"), \
+                mock.patch.object(P, "AGENT_V3_MODELS", {MODEL}), \
+                mock.patch.object(P, "_v5_enabled", return_value=False), \
                 mock.patch.object(P.trae_agent_v3, "open_task", side_effect=opener) as op:
             result = P.trae_solo_chat(self.account(), {
                 "model": ALIAS, "messages": [{"role": "user", "content": "hi"}],

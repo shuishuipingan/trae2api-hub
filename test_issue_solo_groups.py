@@ -124,9 +124,9 @@ class SoloTransport(_TransportFixture, unittest.TestCase):
         self.assert_request(SEED, AGENT)
 
     def test_1214_omits_config_name_and_routes_to_agent_remote(self):
-        """Legacy fallback path for 1214 (TRAE_AGENT_V3_DISABLE=1): no config_name."""
+        """Legacy fallback path for 1214 (v5 off): no config_name."""
         key = "deepseek-v4.1-flash-1214"
-        with mock.patch.dict(os.environ, {"TRAE_AGENT_V3_DISABLE": "1"}):
+        with mock.patch.dict(os.environ, {"TRAE_V5_DISABLE": "1", "TRAE_AGENT_V3_DISABLE": "1"}):
             for alias in (key, "DeepSeek-V4.1-Flash-1214"):
                 with self.subTest(alias=alias):
                     result = P.trae_solo_chat(ACCOUNT, {"model": alias, "messages": MESSAGES})
@@ -136,8 +136,9 @@ class SoloTransport(_TransportFixture, unittest.TestCase):
                     self.assertEqual(body["model"], key)
                     self.assertNotIn("config_name", body)          # 唯独它不能带
                     self.assertEqual(result["model"], key)
-            # 对照：兄弟模型仍必须带 config_name
-            P.trae_solo_chat(ACCOUNT, {"model": "DeepSeek-V4.1-Flash", "messages": MESSAGES})
+            # 对照：兄弟模型退回 v5 关闭时的 SOLO 时仍必须带 config_name
+            with mock.patch.dict(os.environ, {"TRAE_V5_DISABLE": "1"}):
+                P.trae_solo_chat(ACCOUNT, {"model": "DeepSeek-V4.1-Flash", "messages": MESSAGES})
             sibling = json.loads(self.requests[-1].data)
             self.assertEqual(sibling["config_name"], "deepseek-v4.1-flash")
 
@@ -267,7 +268,7 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
         for path, alias, key, group in (("/v1/responses", "GLM-5.3", "glm-5.3", WORK),
                                         ("/responses", "DeepSeek-V4.1-Flash", "deepseek-v4.1-flash", WORK),
                                         ("/v1/responses", "Seed-Code-solo", SEED, AGENT)):
-            with self.subTest(model=alias):
+            with self.subTest(model=alias), mock.patch.dict(os.environ, {"TRAE_V5_DISABLE": "1"}):
                 status, body = self.post(path, alias, input="hi", instructions="Be concise.", max_output_tokens=16)
                 self.assertEqual(status, 200, body)
                 result = json.loads(body)

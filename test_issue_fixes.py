@@ -7,6 +7,7 @@ import os
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import trae_accounts as A
@@ -598,6 +599,187 @@ class Issue39StickyConversationTests(unittest.TestCase):
                                    session_scope="s1")
             self.assertTrue(captured["session_scope"].startswith("s1|conv="))
             self.assertNotEqual(captured["session_scope"], "s1")
+
+
+class FlashTransportRoutingTests(unittest.TestCase):
+    """DS flash transport split.
+
+    deepseek-v4.1-flash rides v5/generate (solo_agent_lite, MCP tools mounted)
+    while v5 is on; agent-v3 create_agent_task is no longer used for it.
+    deepseek-v4.1-flash-1214 rides v5/generate as solo_agent_remote with tool
+    calls emulated through the text protocol.
+    """
+
+    FLASH = "deepseek-v4.1-flash"
+    FLASH_1214 = "deepseek-v4.1-flash-1214"
+    ALIAS_1214 = "DeepSeek-V4.1-Flash-1214"
+    _KEYS = ("TRAE_V5_DISABLE", "TRAE_V5_ENABLED", "TRAE_AGENT_V3_DISABLE")
+
+    def setUp(self):
+        self._saved = {k: os.environ.get(k) for k in self._KEYS}
+        for k in self._KEYS:
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def test_flash_prefers_v5(self):
+        for name in (self.FLASH, self.FLASH + "-solo"):
+            with self.subTest(model=name):
+                self.assertTrue(P._v5_enabled(name))
+                self.assertFalse(P._agent_v3_enabled(name))
+
+    def test_flash_v5_off_uses_neither_native_transport(self):
+        os.environ["TRAE_V5_DISABLE"] = "1"
+        self.assertFalse(P._v5_enabled(self.FLASH))
+        self.assertFalse(P._agent_v3_enabled(self.FLASH))
+
+    def test_flash_1214_prefers_v5(self):
+        for v5_off in (None, "1"):
+            if v5_off:
+                os.environ["TRAE_V5_DISABLE"] = v5_off
+            for name in (self.FLASH_1214, self.ALIAS_1214):
+                with self.subTest(model=name, v5_off=v5_off):
+                    self.assertEqual(P._v5_enabled(name), not v5_off)
+                    self.assertFalse(P._agent_v3_enabled(name))
+
+    def _solo_chat(self, model):
+        payload = {"model": model, "messages": [{"role": "user", "content": "hi"}]}
+        with mock.patch.object(P.trae_accounts, "ensure_personal_account"), \
+                mock.patch.object(P, "_trae_v5_chat",
+                                  return_value={"content": "v5", "finish_reason": "stop",
+                                                "usage": {}, "tool_calls": []}) as v5_chat, \
+                mock.patch.object(P, "_trae_agent_v3_chat",
+                                  return_value={"content": "v3", "finish_reason": "stop",
+                                                "usage": {}, "tool_calls": []}) as v3_chat:
+            res = P.trae_solo_chat({"uid": "fixture-flash", "realm": "cn", "token": "t"}, payload)
+        return res, v5_chat, v3_chat
+
+    def test_flash_uses_v5_transport_by_default(self):
+        res, v5_chat, v3_chat = self._solo_chat(self.FLASH)
+        self.assertEqual(res["content"], "v5")
+        self.assertEqual(v5_chat.call_count, 1)
+        self.assertEqual(v5_chat.call_args[0][2], self.FLASH)
+        self.assertEqual(v3_chat.call_count, 0)
+
+    def test_flash_1214_uses_v5_transport(self):
+        res, v5_chat, v3_chat = self._solo_chat(self.ALIAS_1214)
+        self.assertEqual(res["content"], "v5")
+        self.assertEqual(v5_chat.call_count, 1)
+        self.assertEqual(v5_chat.call_args[0][2], self.FLASH_1214)
+        self.assertEqual(v3_chat.call_count, 0)
+
+
+class Flash1214EmuToolTests(unittest.TestCase):
+    """deepseek-v4.1-flash-1214 on v5: client tools emulated through the text protocol."""
+
+    FLASH_1214 = "deepseek-v4.1-flash-1214"
+    TOOLS = [{"type": "function", "function": {
+        "name": "get_weather", "description": "Weather lookup",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]
+
+    def test_parser_streams_content_and_calls_across_split_tags(self):
+        parser = V.EmuToolCallParser()
+        emitted = []
+        for chunk in ("Checking now.\n<tool", "_call>\n{\"name\": \"get_weather\", ",
+                      "\"arguments\": {\"city\": \"Beijing\"}}\n</tool", "_call>\nDone."):
+            emitted.append(parser.feed(chunk))
+        self.assertEqual("".join(emitted), "Checking now.\n\nDone.")
+        self.assertEqual(parser.flush(), "")
+        self.assertEqual(parser.calls, [("get_weather", '{"city": "Beijing"}')])
+
+    def test_parser_handles_fences_and_unterminated_call(self):
+        parser = V.EmuToolCallParser()
+        out = parser.feed("```xml\n<tool_call>\n{\"name\": \"a\", \"arguments\": {}}\n</tool_call>\n```\ntail")
+        self.assertEqual(out, "tail")
+        self.assertEqual(parser.flush(), "")
+        self.assertEqual(parser.calls, [("a", "{}")])
+
+        parser = V.EmuToolCallParser()
+        self.assertEqual(parser.feed('<tool_call>\n{"name": "b", "arguments": {"x": 1'), "")
+        self.assertEqual(parser.flush(), "")
+        # Truncated JSON stays raw so the tail rejects it like a native broken call.
+        self.assertEqual(parser.calls, [("", '{"name": "b", "arguments": {"x": 1')])
+
+        parser = V.EmuToolCallParser()
+        self.assertEqual(parser.feed("<tool_call>not json</tool_call>"), "")
+        self.assertEqual(parser.calls, [("", "not json")])
+
+    def test_fresh_request_omits_capabilities_and_declares_text_tools(self):
+        payload = {"model": self.FLASH_1214, "tools": self.TOOLS,
+                   "messages": [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]}
+        body, state, f2o, meta = V.build_v5_request(
+            SimpleNamespace(uid="u1"), payload, self.FLASH_1214, store=V.V5SessionStore(),
+            force_fresh=True, agent_type_override="solo_agent_remote")
+        self.assertNotIn("capabilities", body["run_context"])
+        rules = body["run_context"]["base_render_context"]["raw_rules"]
+        self.assertEqual([r["file_path"] for r in rules], ["SYSTEM_INSTRUCTIONS.md", "CLIENT_TOOLS.md"])
+        self.assertIn('"name": "get_weather"', rules[1]["content"])
+        self.assertTrue(meta["emu_tools"])
+        self.assertTrue(state.emu_tools)
+        self.assertEqual((f2o, state.full_to_orig), ({}, {}))
+
+    def test_tool_results_continuation_uses_tool_result_user_turn(self):
+        store = V.V5SessionStore()
+        state = V.V5SessionState("k", "conv")
+        state.context_id = "ctx1"
+        state.history_id_list = ["h1"]
+        state.emu_tools = True
+        state.pending_tool_calls = {"call_a": "get_weather"}
+        store.put(state)
+        payload = {"model": self.FLASH_1214, "tools": self.TOOLS, "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "call_a", "type": "function",
+                                                                     "function": {"name": "get_weather", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "call_a", "content": "21C"},
+        ]}
+        body, got_state, _f2o, meta = V.build_v5_request(
+            SimpleNamespace(uid="u1"), payload, self.FLASH_1214, store=store)
+        self.assertIs(got_state, state)
+        self.assertEqual(meta["mode"], "tool_results")
+        self.assertTrue(meta["emu_tools"])
+        self.assertNotIn("tool_results", body["input"])
+        text = body["input"]["user_message"]["messages"][0]["text_content"]
+        self.assertEqual(text, 'Tool results:\n<tool_result tool="get_weather">\n21C\n</tool_result>')
+
+    def test_stream_text_tool_calls_are_emitted_as_tool_calls(self):
+        state = V.V5SessionState("k", "conv")
+        state.context_id = "ctx1"
+        state.history_id_list = ["h1"]
+        store = V.V5SessionStore()
+        text = '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n</tool_call>'
+        lines = [
+            "event: output_text_delta",
+            "data: %s" % json.dumps({"delta": text[:20]}),
+            "event: output_text_delta",
+            "data: %s" % json.dumps({"delta": text[20:]}),
+            "event: request_completion",
+            'data: {"finish_reason": "stop"}',
+        ]
+        class FakeResp:
+            def __init__(self):
+                self.state = state
+                self.store = store
+                self.full_to_orig = {}
+                self.turn_count = 2
+                self.account = None
+                self.emu_tools = True
+
+            def __iter__(self):
+                return iter(l.encode() for l in lines)
+
+        frames = list(V.iter_v5_deltas(FakeResp()))
+        calls = [d for d, _f, _u in frames if d.get("tool_calls")]
+        self.assertEqual(len(calls), 1)
+        call = calls[0]["tool_calls"][0]
+        self.assertEqual(call["function"]["name"], "get_weather")
+        self.assertEqual(json.loads(call["function"]["arguments"]), {"city": "Paris"})
+        self.assertEqual(state.pending_tool_calls, {call["id"]: "get_weather"})
+        self.assertEqual([f for _d, f, _u in frames if f], ["tool_calls"])
 
 
 if __name__ == "__main__":
