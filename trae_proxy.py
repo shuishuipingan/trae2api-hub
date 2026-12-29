@@ -119,7 +119,15 @@ V5_MODELS = {
     "minimax-m4", "minimax-m4-highspeed", "minimax-m3.1-flash",
     "glm-5.4", "qwen4-max", "qwen-3.6-plus", "kimi-k3.1-pro",
     "kimi-k3.1-pro-highspeed", "doubao-seed-2.2-turbo", "minimax-m2.7",
+    "deepseek-v4.1-flash", "deepseek-v4.1-flash-1214",
 }
+# deepseek-v4.1-flash rides v5/generate (solo_agent_lite, MCP tools mounted): the
+# agent-v3 create_agent_task channel kept failing on it and burned one upstream
+# conversation per request. deepseek-v4.1-flash-1214 rides v5/generate as
+# solo_agent_remote (lite answers HTTP 500 there). It has no mounted MCP tools,
+# so caller tools are emulated through the text protocol (trae_v5.V5_EMU_TOOL_MODELS):
+# schemas go into raw_rules, calls come back as <tool_call> blocks and results are
+# replayed as <tool_result> user turns.
 V5_MODEL_ALIASES = {
     "GLM-5.4": "glm-5.4", "MiniMax-M4": "minimax-m4",
     "MiniMax-M4-HighSpeed": "minimax-m4-highspeed",
@@ -219,7 +227,10 @@ def solo_function_for(model):
 # (Max profile: ~1M context, 128000 output, vision, native MCP tools).  The old
 # SOLO llm_utils_chat path stays available as a degraded fallback and is used
 # when TRAE_AGENT_V3_DISABLE=1.
-AGENT_V3_MODELS = {"deepseek-v4.1-flash-1214"}
+# Empty by default: deepseek-v4.1-flash-1214 moved to v5/generate (the agent-v3
+# channel kept failing on it); a catalog entry with solo_transport=agent_v3 still
+# opts a model back in.
+AGENT_V3_MODELS = set()
 
 
 def _agent_v3_enabled(model):

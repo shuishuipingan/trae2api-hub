@@ -33,7 +33,12 @@ V5_MCP_PREFIX = "mcp_%s_" % V5_MCP_SERVER_NAME
 V5_APP_ID = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_]+")
-_V5_REMOTE_AGENT_MODELS = {"Kuka-T", "Doubao-Seed-Code", "qwen3.8-flash"}
+_V5_REMOTE_AGENT_MODELS = {"Kuka-T", "Doubao-Seed-Code", "qwen3.8-flash", "deepseek-v4.1-flash-1214"}
+# Models served by v5/generate whose declared MCP tools are never mounted upstream
+# (metadata allowed_tool_names stays ['ToolSearch']; solo_agent_lite answers HTTP 500).
+# Client tools ride a text protocol instead: schemas go in a raw_rules entry, the model
+# answers with <tool_call> text blocks, and tool results return as a <tool_result> user turn.
+V5_EMU_TOOL_MODELS = frozenset({"deepseek-v4.1-flash-1214"})
 _V5_AGENT_TYPE_LOCK = threading.Lock()
 _V5_AGENT_TYPE_CACHE = {}
 _V5_COOLDOWN_LOCK = threading.Lock()
@@ -1071,7 +1076,7 @@ class V5SessionState:
     __slots__ = (
         "key", "conversation_id", "context_id", "history_id_list",
         "user_message_id", "agent_run_id", "pending_tool_calls",
-        "orig_to_full", "full_to_orig", "turn_count", "updated_at",
+        "orig_to_full", "full_to_orig", "turn_count", "updated_at", "emu_tools",
     )
 
     def __init__(self, key, conversation_id):
@@ -1086,6 +1091,7 @@ class V5SessionState:
         self.full_to_orig = {}
         self.turn_count = 0
         self.updated_at = time.time()
+        self.emu_tools = False  # text-protocol tool calls instead of mounted MCP tools
 
 
 class V5SessionStore:
@@ -1196,6 +1202,166 @@ def _trailing_tool_messages(turns):
     return out
 
 
+# --- Text-protocol tool emulation (V5_EMU_TOOL_MODELS) -----------------------
+
+_EMU_OPEN_TAG = "<tool_call>"
+_EMU_CLOSE_TAG = "</tool_call>"
+
+
+def emu_tools_enabled(model_key):
+    """Whether a v5 model emulates client tools through <tool_call> text blocks."""
+    return str(model_key or "").strip() in V5_EMU_TOOL_MODELS
+
+
+def build_emu_tool_rules(tools):
+    """Describe caller tools as a raw_rules entry for models without mounted MCP tools."""
+    defs = []
+    seen = set()
+    for item in tools or []:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function") if isinstance(item.get("function"), dict) else item
+        name = str(fn.get("name") or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        params = fn.get("parameters")
+        if not isinstance(params, dict):
+            params = {"type": "object", "properties": {}}
+        defs.append({
+            "name": name,
+            "description": str(fn.get("description") or "").strip(),
+            "parameters": params,
+        })
+    if not defs:
+        return None
+    try:
+        schema = json.dumps(defs, ensure_ascii=False)
+    except Exception:
+        return None
+    return (
+        "You can call client-side tools. Tool definitions (JSON array):\n<tools>\n"
+        + schema
+        + "\n</tools>\n"
+        "To call a tool, reply with exactly one block per call:\n"
+        '<tool_call>\n{"name": "<tool name>", "arguments": {<arguments>}}\n</tool_call>\n'
+        "Emit several blocks in one reply only when the calls are independent. After the "
+        "blocks, stop and wait; never predict or invent tool output. Tool results arrive in "
+        "the next user message, one block per call:\n"
+        '<tool_result tool="<tool name>">\n<result>\n</tool_result>\n'
+        "Do not use ToolSearch or DeferExecuteTool; the schemas above are complete."
+    )
+
+
+def render_emu_tool_results(trailing_tools, state):
+    """Render role=='tool' messages as the <tool_result> user turn of the text protocol."""
+    blocks = []
+    for m in trailing_tools:
+        tid = str(m.get("tool_call_id") or "").strip()
+        name = state.pending_tool_calls.get(tid) or str(m.get("name") or "").strip()
+        txt = _extract_text_content(m.get("content"))
+        if m.get("is_error"):
+            txt = "Error: " + (txt or "tool execution failed")
+        blocks.append('<tool_result tool="%s">\n%s\n</tool_result>' % (name, txt))
+    return "Tool results:\n" + "\n".join(blocks)
+
+
+def _parse_emu_call(raw):
+    """Parse a <tool_call> body into [(tool_name, args_json_str), ...]."""
+    text = str(raw or "").strip()
+    text = re.sub(r"^```[A-Za-z]*\s*", "", text)
+    text = re.sub(r"\s*```$", "", text)
+    try:
+        obj = json.loads(text)
+    except Exception:
+        try:
+            obj, _end = json.JSONDecoder().raw_decode(text)
+        except Exception:
+            return [("", text)]
+    items = obj if isinstance(obj, list) else [obj]
+    out = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function") if isinstance(item.get("function"), dict) else item
+        name = str(fn.get("name") or fn.get("tool_name") or "").strip()
+        args = fn.get("arguments", fn.get("args", fn.get("parameters")))
+        if isinstance(args, str):
+            try:
+                args = json.loads(args) if args.strip() else {}
+            except Exception:
+                args = {"input": args}
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            args = {"input": args}
+        out.append((name, json.dumps(args, ensure_ascii=False)))
+    return out or [("", text)]
+
+
+def _partial_suffix_len(buf, tag):
+    """Length of the longest suffix of buf that is a proper prefix of tag."""
+    limit = min(len(buf), len(tag) - 1)
+    for k in range(limit, 0, -1):
+        if buf.endswith(tag[:k]):
+            return k
+    return 0
+
+
+class EmuToolCallParser:
+    """Incrementally split streamed model text into content and <tool_call> blocks."""
+
+    def __init__(self):
+        self.buf = ""
+        self.in_call = False
+        self.calls = []  # [(tool_name, args_json_str)]
+        self._strip_lead_fence = False
+
+    def feed(self, chunk):
+        """Consume one text delta and return the content that can be emitted now."""
+        self.buf += chunk
+        out = []
+        while True:
+            if self.in_call:
+                end = self.buf.find(_EMU_CLOSE_TAG)
+                if end < 0:
+                    return "".join(out)
+                self.calls.extend(_parse_emu_call(self.buf[:end]))
+                self.buf = self.buf[end + len(_EMU_CLOSE_TAG):]
+                self.in_call = False
+                self._strip_lead_fence = True
+                continue
+            if self._strip_lead_fence:
+                m = re.match(r"\s*```[A-Za-z]*[ \t]*\r?\n?", self.buf)
+                if m:
+                    self.buf = self.buf[m.end():]
+                self._strip_lead_fence = False
+            start = self.buf.find(_EMU_OPEN_TAG)
+            if start < 0:
+                keep = _partial_suffix_len(self.buf, _EMU_OPEN_TAG)
+                emit = self.buf[:len(self.buf) - keep]
+                self.buf = self.buf[len(self.buf) - keep:]
+                if emit:
+                    out.append(emit)
+                return "".join(out)
+            head = re.sub(r"```[A-Za-z]*[ \t]*\r?\n?\s*$", "", self.buf[:start])
+            self.buf = self.buf[start + len(_EMU_OPEN_TAG):]
+            self.in_call = True
+            if head:
+                out.append(head)
+
+    def flush(self):
+        """End of stream: return leftover content; keep an unterminated call as a call."""
+        out = ""
+        if self.in_call:
+            if self.buf.strip():
+                self.calls.extend(_parse_emu_call(self.buf))
+        elif self.buf:
+            out = self.buf
+        self.buf = ""
+        return out
+
+
 def build_v5_request(account, payload, model_key, display_name=None, session_key=None, store=None,
                      force_fresh=False, agent_type_override=None, remote_agent_models=None,
                      use_max_mode=False, image_uploader=None):
@@ -1217,6 +1383,8 @@ def build_v5_request(account, payload, model_key, display_name=None, session_key
     if not turns:
         raise ValueError("v5/generate requires at least one non-system message")
 
+    emu = emu_tools_enabled(model_key) and bool(payload.get("tools"))
+
     trailing_tools = _trailing_tool_messages(turns)
     trailing_tcids = [str(m.get("tool_call_id") or "").strip() for m in trailing_tools if m.get("tool_call_id")]
 
@@ -1236,6 +1404,23 @@ def build_v5_request(account, payload, model_key, display_name=None, session_key
         and trailing_tools
         and any(tid in state.pending_tool_calls for tid in trailing_tcids)
     ):
+        turn_block = {
+            "session_id": state.conversation_id,
+            "conversation_id": state.conversation_id,
+            "user_message_id": state.user_message_id or str(uuid.uuid4()),
+            "agent_run_id": state.agent_run_id or str(uuid.uuid4()),
+        }
+        if state.emu_tools:
+            # No MCP tools are mounted, so results ride the text protocol as a user turn.
+            body = {
+                "context_id": state.context_id,
+                "history_id_list": list(state.history_id_list),
+                "turn": turn_block,
+                "input": {
+                    "user_message": {"messages": [{"type": "text", "text_content": render_emu_tool_results(trailing_tools, state)}]},
+                },
+            }
+            return body, state, dict(state.full_to_orig), {"mode": "tool_results", "turn_count": len(turns), "emu_tools": True}
         results = []
         for m in trailing_tools:
             tid = str(m.get("tool_call_id") or "").strip()
@@ -1254,19 +1439,14 @@ def build_v5_request(account, payload, model_key, display_name=None, session_key
         body = {
             "context_id": state.context_id,
             "history_id_list": list(state.history_id_list),
-            "turn": {
-                "session_id": state.conversation_id,
-                "conversation_id": state.conversation_id,
-                "user_message_id": state.user_message_id or str(uuid.uuid4()),
-                "agent_run_id": state.agent_run_id or str(uuid.uuid4()),
-            },
+            "turn": turn_block,
             "input": {
                 "tool_results": {
                     "results": results,
                 }
             },
         }
-        return body, state, dict(state.full_to_orig), {"mode": "tool_results", "turn_count": len(turns)}
+        return body, state, dict(state.full_to_orig), {"mode": "tool_results", "turn_count": len(turns), "emu_tools": emu}
 
     # Case 2: Follow-up user message on an active context_id (exactly +1 new user turn)
     last_role = str(turns[-1].get("role") or "").strip().lower()
@@ -1300,7 +1480,7 @@ def build_v5_request(account, payload, model_key, display_name=None, session_key
                 }, follow_imgs),
             },
         }
-        return body, state, dict(state.full_to_orig), {"mode": "user_followup", "turn_count": len(turns)}
+        return body, state, dict(state.full_to_orig), {"mode": "user_followup", "turn_count": len(turns), "emu_tools": emu}
 
     # Case 3: Fresh v5 context (Turn 1 OR stateless/restarted transcript bootstrap)
     override_cid = str(os.environ.get("TRAE_V5_CONVERSATION_ID") or "").strip()
@@ -1318,9 +1498,14 @@ def build_v5_request(account, payload, model_key, display_name=None, session_key
     new_state.user_message_id = umid
     new_state.agent_run_id = arid
 
-    caps, orig_to_full, full_to_orig = build_mcp_capabilities(payload.get("tools"))
+    # Declared MCP tools never mount for emu models, so keep capabilities off the wire.
+    if emu:
+        caps, orig_to_full, full_to_orig = None, {}, {}
+    else:
+        caps, orig_to_full, full_to_orig = build_mcp_capabilities(payload.get("tools"))
     new_state.orig_to_full = orig_to_full
     new_state.full_to_orig = full_to_orig
+    new_state.emu_tools = emu
 
     # Build raw_rules from system/developer instructions only (history is inlined into user_message)
     raw_rules = []
@@ -1330,6 +1515,14 @@ def build_v5_request(account, payload, model_key, display_name=None, session_key
             "content": sys_prompt,
             "rule_type": "always_apply",
         })
+    if emu:
+        emu_rule = build_emu_tool_rules(payload.get("tools"))
+        if emu_rule:
+            raw_rules.append({
+                "file_path": "CLIENT_TOOLS.md",
+                "content": emu_rule,
+                "rule_type": "always_apply",
+            })
 
     _mstart, _mend, _mslice = _active_image_turn_range(payload.get("messages") or [])
     # Uploaded image_ids for the active turn, in message/part order (deduplicated).
@@ -1410,7 +1603,7 @@ def build_v5_request(account, payload, model_key, display_name=None, session_key
         },
         "run_context": run_context,
     }
-    return body, new_state, full_to_orig, {"mode": "fresh", "turn_count": len(turns), "images": len(active_image_ids)}
+    return body, new_state, full_to_orig, {"mode": "fresh", "turn_count": len(turns), "images": len(active_image_ids), "emu_tools": emu}
 
 
 def build_v5_headers(account, client_meta=None):
@@ -1468,7 +1661,7 @@ class V5StreamResponse:
     is_v5 = True
 
     def __init__(self, raw_resp, state, full_to_orig, turn_count, store=None,
-                 account=None, client_meta=None, timeout=180):
+                 account=None, client_meta=None, timeout=180, emu_tools=False):
         self.raw_resp = raw_resp
         self.state = state
         self.full_to_orig = full_to_orig or {}
@@ -1477,6 +1670,7 @@ class V5StreamResponse:
         self.account = account
         self.client_meta = client_meta
         self.timeout = timeout
+        self.emu_tools = bool(emu_tools)
 
     def close(self):
         try:
@@ -1510,6 +1704,8 @@ def open_v5_chat(account, payload, model_key, display_name=None, session_key=Non
        - If Max mode (mode_type=2) was sent, first retry the same agent_type without
          mode_type so a rejected mode_type never mis-caches the wrong agent_type.
        - Otherwise flip agent_type once and cache the winning agent_type.
+    3. A stream-level error 5300001 raised before any text reaches the client is
+       replayed once on a fresh conversation (see iter_v5_deltas).
     """
     used_store = store if store is not None else SESSION_STORE
     body, state, full_to_orig, meta = build_v5_request(
@@ -1633,17 +1829,54 @@ def open_v5_chat(account, payload, model_key, display_name=None, session_key=Non
             raw_resp, state, full_to_orig, meta = _retry_fresh_on_400(body)
         else:
             raise
-    return V5StreamResponse(
+
+    def _reopen_fresh():
+        """Stream-level 5300001 (history-window / tool-argument mismatch on the cached
+        context): drop that context and replay the full transcript on a fresh
+        conversation. The replayed response carries no reopen hook, so it is one-shot."""
+        try:
+            raw_resp.close()
+        except Exception:
+            pass
+        if state is not None:
+            used_store.invalidate(state)
+        body_f, state_f, full_f, meta_f = build_v5_request(
+            account, payload, model_key,
+            display_name=display_name, session_key=session_key,
+            store=used_store, force_fresh=True,
+            remote_agent_models=remote_agent_models,
+            use_max_mode=use_max_mode,
+        )
+        if before_send is not None:
+            before_send(body_f)
+        req_f = urllib.request.Request(
+            V5_GENERATE_URL,
+            data=_encode_json_body(body_f),
+            headers=build_v5_headers(account, client_meta=client_meta),
+            method="POST",
+        )
+        return V5StreamResponse(
+            urllib.request.urlopen(req_f, timeout=timeout), state_f, full_f,
+            meta_f.get("turn_count", 0),
+            store=used_store, account=account, client_meta=client_meta, timeout=timeout,
+            emu_tools=meta_f.get("emu_tools", False),
+        )
+
+    resp = V5StreamResponse(
         raw_resp, state, full_to_orig, meta.get("turn_count", 0),
         store=used_store, account=account, client_meta=client_meta, timeout=timeout,
+        emu_tools=meta.get("emu_tools", False),
     )
+    resp.reopen_fresh = _reopen_fresh
+    return resp
 
 
-def _open_v5_internal_continuation(account, state, internal_slots, client_meta=None, timeout=180):
+def _open_v5_internal_continuation(account, state, internal_slots, client_meta=None, timeout=180,
+                                    message=None):
     """Auto-reply to Trae-internal tools (e.g. ExperienceRecall) not exposed to Codex."""
     results = []
     for _, slot in sorted(internal_slots.items()):
-        msg = "No internal record available. Proceed directly using the user's provided tools."
+        msg = message or "No internal record available. Proceed directly using the user's provided tools."
         results.append({
             "tool_call_id": slot["id"],
             "tool_name": slot["mapped_name"] or slot["name"],
@@ -1662,6 +1895,10 @@ def _open_v5_internal_continuation(account, state, internal_slots, client_meta=N
         },
         "input": {"tool_results": {"results": results}},
     }
+    return _post_v5_generate(body, account, client_meta=client_meta, timeout=timeout)
+
+
+def _post_v5_generate(body, account, client_meta=None, timeout=180):
     data = _encode_json_body(body)
     for attempt in range(3):
         headers = build_v5_headers(account, client_meta=client_meta)
@@ -1677,6 +1914,38 @@ def _open_v5_internal_continuation(account, state, internal_slots, client_meta=N
                 time.sleep(attempt + 1)
                 continue
             raise
+
+
+_EMU_CORRECTIVE = (
+    "Your previous reply was rejected because it tried to invoke a function (native "
+    "function calling is disabled here). Do not invoke any function. Reply with plain "
+    "text only, using the required <{tag}> block to request the tool."
+)
+
+_EMU_INTERNAL_REDIRECT = (
+    "ToolSearch and DeferExecuteTool are unavailable on this client: no deferred tools "
+    "exist, and every tool the user provides is already listed in the rules with its "
+    "full schema. Do not call ToolSearch or DeferExecuteTool again. To request a tool, "
+    "reply with the required <{tag}> block; otherwise answer in plain text."
+)
+
+
+def _open_v5_corrective_continuation(account, state, client_meta=None, timeout=180, message=None):
+    """Re-ask on the same server context after an emu turn ended with no text and no tool call."""
+    body = {
+        "context_id": state.context_id,
+        "history_id_list": list(state.history_id_list),
+        "turn": {
+            "session_id": state.conversation_id,
+            "conversation_id": state.conversation_id,
+            "user_message_id": state.user_message_id or str(uuid.uuid4()),
+            "agent_run_id": state.agent_run_id or str(uuid.uuid4()),
+        },
+        "input": {"user_message": {"messages": [
+            {"type": "text", "text_content": message or _EMU_CORRECTIVE.format(tag=_EMU_OPEN_TAG[1:-1])},
+        ]}},
+    }
+    return _post_v5_generate(body, account, client_meta=client_meta, timeout=timeout)
 
 
 def parse_tool_args_dict(acc_args):
@@ -1854,6 +2123,7 @@ def iter_v5_deltas(v5_resp, terminal_checker=None, status_mapper=None,
     full_to_orig = getattr(v5_resp, "full_to_orig", None) or {}
     store = getattr(v5_resp, "store", None)
     turn_count = getattr(v5_resp, "turn_count", 0)
+    emu_parser = EmuToolCallParser() if getattr(v5_resp, "emu_tools", False) else None
 
     cur_event = ""
     seen_events = []
@@ -1913,6 +2183,29 @@ def iter_v5_deltas(v5_resp, terminal_checker=None, status_mapper=None,
                     raise term
             code = _extract_error_code(obj)
             msg = format_upstream_error_message(obj, default_msg="v5 error")
+            # 5300001 is a history-window / tool-argument mismatch on the cached
+            # context. No text or tool call has reached the client yet, so drop the
+            # context and replay the full transcript on a fresh conversation once.
+            reopen = getattr(v5_resp, "reopen_fresh", None)
+            if (
+                str(code) == "5300001"
+                and not has_text
+                and not tool_slots
+                and callable(reopen)
+            ):
+                v5_resp.reopen_fresh = None
+                fresh = reopen()
+                try:
+                    yield from iter_v5_deltas(
+                        fresh,
+                        terminal_checker=terminal_checker,
+                        status_mapper=status_mapper,
+                        upstream_error_cls=upstream_error_cls,
+                        invalid_args_cls=invalid_args_cls,
+                    )
+                finally:
+                    fresh.close()
+                return
             if callable(status_mapper):
                 st, _, kind = status_mapper(code, msg)
                 tag = " content_policy_rejected" if kind == "content_policy_rejected" and not is_content_policy_error(msg) else ""
@@ -1947,6 +2240,10 @@ def iter_v5_deltas(v5_resp, terminal_checker=None, status_mapper=None,
         if cur_event == "output_text_delta":
             chunk = obj.get("delta")
             if isinstance(chunk, str) and chunk:
+                if emu_parser is not None:
+                    chunk = emu_parser.feed(chunk)
+                    if not chunk:
+                        continue
                 if chunk.strip():
                     has_text = True
                 yield {"content": chunk}, None, None
@@ -1992,10 +2289,40 @@ def iter_v5_deltas(v5_resp, terminal_checker=None, status_mapper=None,
                 finish_reason = fr
             break
 
+    # Emulated tool calls: fold parsed <tool_call> blocks into the native slot shape.
+    # Native loader calls (ToolSearch) are no-ops without mounted tools, so emulated
+    # calls win whenever both appear.
+    emu_dropped_loader = False
+    if emu_parser is not None:
+        emu_tail = emu_parser.flush()
+        if emu_tail.strip():
+            has_text = True
+        # No MCP tool is mounted under emu (allowed=['ToolSearch']), so a native
+        # tool_call_delta slot is always a Trae-internal loader, and the model also
+        # emits ToolSearch / DeferExecuteTool through the text protocol. Neither
+        # exists on the client (DSH answers "unknown tool"), so a loader never reaches
+        # the client: text-protocol loaders are dropped here, and a native-only turn
+        # is answered by the internal-continuation branch below.
+        if emu_parser.calls:
+            tool_slots.clear()
+        for emu_name, emu_args in emu_parser.calls:
+            if emu_name in _DEFERRED_TOOL_LOADER_NAMES:
+                emu_dropped_loader = True
+                continue
+            tool_slots[len(tool_slots)] = {
+                "id": "call_" + uuid.uuid4().hex[:24],
+                "mapped_name": emu_name,
+                "name": emu_name,
+                "args": emu_args,
+                "last_chunk": emu_args,
+            }
+        if emu_tail:
+            yield {"content": emu_tail}, None, None
+
     # Fail fast if upstream metadata confirms zero declared MCP tools were mounted
     # and the model only invoked a cloud-side deferred loader (ToolSearch/DeferExecuteTool).
     only_loaders = _only_deferred_tool_loaders(tool_slots, full_to_orig)
-    if only_loaders and allowed_tool_names is not None:
+    if only_loaders and allowed_tool_names is not None and emu_parser is None:
         exposed = set(allowed_tool_names) | set(allowed_deferred_tool_names or ())
         if not (exposed & (set(full_to_orig.keys()) | set(full_to_orig.values()))):
             if state is not None and store is not None:
@@ -2014,30 +2341,38 @@ def iter_v5_deltas(v5_resp, terminal_checker=None, status_mapper=None,
     # transparently auto-continue up to 2 hops without leaking unknown tool names to Codex.
     if (
         tool_slots
-        and full_to_orig
+        and (full_to_orig or emu_parser is not None)
         and state is not None
         and state.context_id
         and state.history_id_list
         and getattr(v5_resp, "account", None) is not None
         and getattr(v5_resp, "_internal_hops", 0) < 2
     ):
-        all_internal = all(
-            not _slot_is_declared_or_run_mcp(slot, full_to_orig)
-            for slot in tool_slots.values()
-        )
+        # Under emu, parsed <tool_call> blocks are caller tool calls and must reach the
+        # client; only native (non-emu) slots are Trae-internal loaders to auto-answer.
+        if emu_parser is not None:
+            all_internal = not emu_parser.calls
+        else:
+            all_internal = all(
+                not _slot_is_declared_or_run_mcp(slot, full_to_orig)
+                for slot in tool_slots.values()
+            )
         if all_internal:
             cont_raw = _open_v5_internal_continuation(
                 v5_resp.account, state, tool_slots,
                 client_meta=getattr(v5_resp, "client_meta", None),
                 timeout=getattr(v5_resp, "timeout", 180),
+                message=_EMU_INTERNAL_REDIRECT.format(tag=_EMU_OPEN_TAG[1:-1]) if emu_parser is not None else None,
             )
             cont_resp = V5StreamResponse(
                 cont_raw, state, full_to_orig, turn_count, store=store,
                 account=v5_resp.account,
                 client_meta=getattr(v5_resp, "client_meta", None),
                 timeout=getattr(v5_resp, "timeout", 180),
+                emu_tools=getattr(v5_resp, "emu_tools", False),
             )
             cont_resp._internal_hops = getattr(v5_resp, "_internal_hops", 0) + 1
+            cont_resp._emu_retries = getattr(v5_resp, "_emu_retries", 0)
             try:
                 yield from iter_v5_deltas(
                     cont_resp,
@@ -2050,7 +2385,25 @@ def iter_v5_deltas(v5_resp, terminal_checker=None, status_mapper=None,
                 cont_resp.close()
             return
 
-    if only_loaders:
+    # Native-only emu turn (the tool_result redirect did not take): nothing
+    # client-callable was produced, so the loader name must never reach the client.
+    # While corrective retries remain, fall through to the user-message corrective
+    # below; once they run out, fail loudly. Text-protocol calls that survived the
+    # loader filter above never reach this state.
+    native_stuck = bool(emu_parser is not None and tool_slots and not emu_parser.calls)
+    if native_stuck and getattr(v5_resp, "_emu_retries", 0) >= 2:
+        if state is not None and store is not None:
+            store.invalidate(state)
+        loader_names = ",".join(sorted({
+            str(s.get("mapped_name") or s.get("name") or "ToolSearch")
+            for s in tool_slots.values()
+        }))
+        raise upstream_error_cls(
+            502,
+            "v5/generate emu stuck on %s without MCP tools" % loader_names,
+        )
+
+    if only_loaders and not native_stuck:
         if state is not None and store is not None:
             store.invalidate(state)
         loader_names = ",".join(sorted({
@@ -2063,9 +2416,60 @@ def iter_v5_deltas(v5_resp, terminal_checker=None, status_mapper=None,
         )
 
     finish_is_length = finish_reason in ("length", "max_tokens")
-    if not tool_slots and not has_text and not (has_reasoning and finish_is_length):
+    # A dropped text-protocol loader leaves nothing client-callable; even when the model
+    # prefixed it with text, the turn must not end as plain prose.
+    loader_only = emu_dropped_loader and not tool_slots
+    if native_stuck or loader_only or (
+        not tool_slots and not has_text and not (has_reasoning and finish_is_length)
+    ):
+        # Emu models often end a turn with no text and no tool call; a corrective user
+        # follow-up on the same server context recovers the tool call.
+        if (
+            emu_parser is not None
+            and state is not None
+            and state.context_id
+            and state.history_id_list
+            and getattr(v5_resp, "account", None) is not None
+            and not is_content_policy_error(finish_reason)
+            and getattr(v5_resp, "_emu_retries", 0) < 2
+        ):
+            try:
+                cont_raw = _open_v5_corrective_continuation(
+                    v5_resp.account, state,
+                    client_meta=getattr(v5_resp, "client_meta", None),
+                    timeout=getattr(v5_resp, "timeout", 180),
+                    message=_EMU_INTERNAL_REDIRECT.format(tag=_EMU_OPEN_TAG[1:-1]) if (loader_only or native_stuck) else None,
+                )
+            except urllib.error.HTTPError:
+                cont_raw = None
+            if cont_raw is not None:
+                cont_resp = V5StreamResponse(
+                    cont_raw, state, full_to_orig, turn_count, store=store,
+                    account=v5_resp.account,
+                    client_meta=getattr(v5_resp, "client_meta", None),
+                    timeout=getattr(v5_resp, "timeout", 180),
+                    emu_tools=True,
+                )
+                cont_resp._emu_retries = getattr(v5_resp, "_emu_retries", 0) + 1
+                cont_resp._internal_hops = getattr(v5_resp, "_internal_hops", 0)
+                try:
+                    yield from iter_v5_deltas(
+                        cont_resp,
+                        terminal_checker=terminal_checker,
+                        status_mapper=status_mapper,
+                        upstream_error_cls=upstream_error_cls,
+                        invalid_args_cls=invalid_args_cls,
+                    )
+                finally:
+                    cont_resp.close()
+                return
         if state is not None and store is not None:
             store.invalidate(state)
+        if loader_only:
+            raise upstream_error_cls(
+                502,
+                "v5/generate emu stuck on ToolSearch/DeferExecuteTool after corrective retries",
+            )
         st = 400 if is_content_policy_error(finish_reason) else 502
         raise upstream_error_cls(
             st, _empty_content_detail("v5/generate", seen_events, finish_reason, reasoning_only=has_reasoning))
