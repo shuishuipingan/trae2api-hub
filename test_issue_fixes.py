@@ -604,10 +604,10 @@ class Issue39StickyConversationTests(unittest.TestCase):
 class FlashTransportRoutingTests(unittest.TestCase):
     """DS flash transport split.
 
-    deepseek-v4.1-flash rides v5/generate (solo_agent_lite, MCP tools mounted)
-    while v5 is on; agent-v3 create_agent_task is no longer used for it.
-    deepseek-v4.1-flash-1214 rides v5/generate as solo_agent_remote with tool
-    calls emulated through the text protocol.
+    deepseek-v4.1-flash rides v5/generate while v5 is on (one upstream
+    conversation per session, MCP tools mounted). deepseek-v4.1-flash-1214
+    also rides v5/generate (solo_agent_remote) with tool calls emulated
+    through the text protocol; agent-v3 create_agent_task is no longer used.
     """
 
     FLASH = "deepseek-v4.1-flash"
@@ -780,6 +780,137 @@ class Flash1214EmuToolTests(unittest.TestCase):
         self.assertEqual(json.loads(call["function"]["arguments"]), {"city": "Paris"})
         self.assertEqual(state.pending_tool_calls, {call["id"]: "get_weather"})
         self.assertEqual([f for _d, f, _u in frames if f], ["tool_calls"])
+
+    @staticmethod
+    def _sse(event, obj):
+        return ["event: %s" % event, "data: %s" % json.dumps(obj)]
+
+    def _emu_resp(self, lines, retries=0):
+        state = V.V5SessionState("k", "conv")
+        state.context_id = "ctx1"
+        state.history_id_list = ["h1"]
+        state.emu_tools = True
+        store = V.V5SessionStore()
+        store.put(state)
+
+        class Raw:
+            def __init__(self, ls):
+                self.ls = ls
+
+            def __iter__(self):
+                flat = [line for item in self.ls for line in (item if isinstance(item, list) else [item])]
+                return iter(line.encode() for line in flat)
+
+            def close(self):
+                pass
+
+        resp = V.V5StreamResponse(Raw(lines), state, {}, 2, store=store,
+                                  account=SimpleNamespace(uid="u1"), emu_tools=True)
+        resp._emu_retries = retries
+        resp._internal_hops = 2
+        return resp, Raw
+
+    def test_native_loader_slot_is_corrected_not_leaked_as_tool_call(self):
+        native = [
+            self._sse("tool_call_delta", {"tool_call_id": "tc1", "index": 0,
+                                          "tool_name": "ToolSearch", "arguments": {"query": "weather"}}),
+            self._sse("request_completion", {"finish_reason": "tool_calls"}),
+        ]
+        recovered = [
+            self._sse("output_text_delta", {"delta":
+                      '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Oslo"}}\n</tool_call>'}),
+            self._sse("request_completion", {"finish_reason": "stop"}),
+        ]
+        resp, Raw = self._emu_resp(native)
+        with mock.patch.object(V, "_open_v5_corrective_continuation",
+                               return_value=Raw(recovered)) as cont:
+            frames = list(V.iter_v5_deltas(resp))
+        calls = [c for d, _f, _u in frames for c in d.get("tool_calls") or []]
+        self.assertEqual([c["function"]["name"] for c in calls], ["get_weather"])
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"city": "Oslo"})
+        message = cont.call_args.kwargs["message"]
+        self.assertIn("ToolSearch", message)
+        self.assertIn("<tool_call>", message)
+
+    def test_native_loader_slot_fails_loudly_once_retries_are_spent(self):
+        native = [
+            self._sse("tool_call_delta", {"tool_call_id": "tc1", "index": 0,
+                                          "tool_name": "DeferExecuteTool", "arguments": {}}),
+            self._sse("request_completion", {"finish_reason": "tool_calls"}),
+        ]
+        resp, _Raw = self._emu_resp(native, retries=2)
+        with self.assertRaises(RuntimeError) as ctx:
+            list(V.iter_v5_deltas(resp))
+        self.assertIn("DeferExecuteTool", str(ctx.exception))
+
+    @staticmethod
+    def _err_5300001(message):
+        return ["event: error", "data: %s" % json.dumps({"code": 5300001, "message": message})]
+
+    def _plain_v5_resp(self, lines, key="k"):
+        class Raw:
+            def __iter__(self):
+                return iter(line.encode() for line in lines)
+
+            def close(self):
+                pass
+
+        state = V.V5SessionState(key, "conv")
+        state.context_id = "ctx-%s" % key
+        state.history_id_list = ["h-%s" % key]
+        store = V.V5SessionStore()
+        store.put(state)
+        resp = V.V5StreamResponse(Raw(), state, {}, 2, store=store,
+                                  account=SimpleNamespace(uid="u1"))
+        return resp, state, store
+
+    def test_5300001_before_content_replays_on_fresh_conversation(self):
+        failing = self._err_5300001(
+            "tool source assistant must be the final message of the history window")
+        replayed = [
+            "event: output_text_delta",
+            'data: {"delta": "recovered"}',
+            "event: request_completion",
+            'data: {"finish_reason": "stop"}',
+        ]
+        fresh_resp, _fresh_state, _fresh_store = self._plain_v5_resp(replayed, key="fresh")
+        resp, state, store = self._plain_v5_resp(failing, key="stale")
+        reopen_calls = []
+
+        def reopen():
+            reopen_calls.append(1)
+            return fresh_resp
+
+        resp.reopen_fresh = reopen
+        frames = list(V.iter_v5_deltas(resp))
+        self.assertEqual(reopen_calls, [1])
+        self.assertIsNone(resp.reopen_fresh)
+        self.assertIsNone(store.get(state.key))
+        self.assertEqual(
+            "".join(d["content"] for d, _f, _u in frames if d.get("content")), "recovered")
+        self.assertEqual([f for _d, f, _u in frames if f], ["stop"])
+
+    def test_5300001_after_content_is_not_replayed(self):
+        lines = [
+            "event: output_text_delta",
+            'data: {"delta": "partial"}',
+        ] + self._err_5300001("incomplete model tool arguments")
+        resp, _state, _store = self._plain_v5_resp(lines)
+        reopen = mock.Mock()
+        resp.reopen_fresh = reopen
+        with self.assertRaises(RuntimeError) as ctx:
+            list(V.iter_v5_deltas(resp))
+        self.assertIn("5300001", str(ctx.exception))
+        reopen.assert_not_called()
+
+    def test_5300001_replay_is_one_shot(self):
+        failing = self._err_5300001("incomplete model tool arguments")
+        fresh_resp, _fresh_state, _fresh_store = self._plain_v5_resp(failing, key="fresh")
+        resp, _state, _store = self._plain_v5_resp(failing, key="stale")
+        resp.reopen_fresh = lambda: fresh_resp
+        with self.assertRaises(RuntimeError) as ctx:
+            list(V.iter_v5_deltas(resp))
+        self.assertIn("5300001", str(ctx.exception))
 
 
 if __name__ == "__main__":

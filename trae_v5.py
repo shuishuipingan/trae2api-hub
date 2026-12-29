@@ -1704,6 +1704,8 @@ def open_v5_chat(account, payload, model_key, display_name=None, session_key=Non
        - If Max mode (mode_type=2) was sent, first retry the same agent_type without
          mode_type so a rejected mode_type never mis-caches the wrong agent_type.
        - Otherwise flip agent_type once and cache the winning agent_type.
+    3. A stream-level error 5300001 raised before any text reaches the client is
+       replayed once on a fresh conversation (see iter_v5_deltas).
     """
     used_store = store if store is not None else SESSION_STORE
     body, state, full_to_orig, meta = build_v5_request(
@@ -1827,18 +1829,54 @@ def open_v5_chat(account, payload, model_key, display_name=None, session_key=Non
             raw_resp, state, full_to_orig, meta = _retry_fresh_on_400(body)
         else:
             raise
-    return V5StreamResponse(
+
+    def _reopen_fresh():
+        """Stream-level 5300001 (history-window / tool-argument mismatch on the cached
+        context): drop that context and replay the full transcript on a fresh
+        conversation. The replayed response carries no reopen hook, so it is one-shot."""
+        try:
+            raw_resp.close()
+        except Exception:
+            pass
+        if state is not None:
+            used_store.invalidate(state)
+        body_f, state_f, full_f, meta_f = build_v5_request(
+            account, payload, model_key,
+            display_name=display_name, session_key=session_key,
+            store=used_store, force_fresh=True,
+            remote_agent_models=remote_agent_models,
+            use_max_mode=use_max_mode,
+        )
+        if before_send is not None:
+            before_send(body_f)
+        req_f = urllib.request.Request(
+            V5_GENERATE_URL,
+            data=_encode_json_body(body_f),
+            headers=build_v5_headers(account, client_meta=client_meta),
+            method="POST",
+        )
+        return V5StreamResponse(
+            urllib.request.urlopen(req_f, timeout=timeout), state_f, full_f,
+            meta_f.get("turn_count", 0),
+            store=used_store, account=account, client_meta=client_meta, timeout=timeout,
+            emu_tools=meta_f.get("emu_tools", False),
+        )
+
+    resp = V5StreamResponse(
         raw_resp, state, full_to_orig, meta.get("turn_count", 0),
         store=used_store, account=account, client_meta=client_meta, timeout=timeout,
         emu_tools=meta.get("emu_tools", False),
     )
+    resp.reopen_fresh = _reopen_fresh
+    return resp
 
 
-def _open_v5_internal_continuation(account, state, internal_slots, client_meta=None, timeout=180):
+def _open_v5_internal_continuation(account, state, internal_slots, client_meta=None, timeout=180,
+                                    message=None):
     """Auto-reply to Trae-internal tools (e.g. ExperienceRecall) not exposed to Codex."""
     results = []
     for _, slot in sorted(internal_slots.items()):
-        msg = "No internal record available. Proceed directly using the user's provided tools."
+        msg = message or "No internal record available. Proceed directly using the user's provided tools."
         results.append({
             "tool_call_id": slot["id"],
             "tool_name": slot["mapped_name"] or slot["name"],
@@ -1884,8 +1922,15 @@ _EMU_CORRECTIVE = (
     "text only, using the required <{tag}> block to request the tool."
 )
 
+_EMU_INTERNAL_REDIRECT = (
+    "ToolSearch and DeferExecuteTool are unavailable on this client: no deferred tools "
+    "exist, and every tool the user provides is already listed in the rules with its "
+    "full schema. Do not call ToolSearch or DeferExecuteTool again. To request a tool, "
+    "reply with the required <{tag}> block; otherwise answer in plain text."
+)
 
-def _open_v5_corrective_continuation(account, state, client_meta=None, timeout=180):
+
+def _open_v5_corrective_continuation(account, state, client_meta=None, timeout=180, message=None):
     """Re-ask on the same server context after an emu turn ended with no text and no tool call."""
     body = {
         "context_id": state.context_id,
@@ -1897,7 +1942,7 @@ def _open_v5_corrective_continuation(account, state, client_meta=None, timeout=1
             "agent_run_id": state.agent_run_id or str(uuid.uuid4()),
         },
         "input": {"user_message": {"messages": [
-            {"type": "text", "text_content": _EMU_CORRECTIVE.format(tag=_EMU_OPEN_TAG[1:])},
+            {"type": "text", "text_content": message or _EMU_CORRECTIVE.format(tag=_EMU_OPEN_TAG[1:-1])},
         ]}},
     }
     return _post_v5_generate(body, account, client_meta=client_meta, timeout=timeout)
@@ -2138,6 +2183,29 @@ def iter_v5_deltas(v5_resp, terminal_checker=None, status_mapper=None,
                     raise term
             code = _extract_error_code(obj)
             msg = format_upstream_error_message(obj, default_msg="v5 error")
+            # 5300001 is a history-window / tool-argument mismatch on the cached
+            # context. No text or tool call has reached the client yet, so drop the
+            # context and replay the full transcript on a fresh conversation once.
+            reopen = getattr(v5_resp, "reopen_fresh", None)
+            if (
+                str(code) == "5300001"
+                and not has_text
+                and not tool_slots
+                and callable(reopen)
+            ):
+                v5_resp.reopen_fresh = None
+                fresh = reopen()
+                try:
+                    yield from iter_v5_deltas(
+                        fresh,
+                        terminal_checker=terminal_checker,
+                        status_mapper=status_mapper,
+                        upstream_error_cls=upstream_error_cls,
+                        invalid_args_cls=invalid_args_cls,
+                    )
+                finally:
+                    fresh.close()
+                return
             if callable(status_mapper):
                 st, _, kind = status_mapper(code, msg)
                 tag = " content_policy_rejected" if kind == "content_policy_rejected" and not is_content_policy_error(msg) else ""
@@ -2224,14 +2292,24 @@ def iter_v5_deltas(v5_resp, terminal_checker=None, status_mapper=None,
     # Emulated tool calls: fold parsed <tool_call> blocks into the native slot shape.
     # Native loader calls (ToolSearch) are no-ops without mounted tools, so emulated
     # calls win whenever both appear.
+    emu_dropped_loader = False
     if emu_parser is not None:
         emu_tail = emu_parser.flush()
         if emu_tail.strip():
             has_text = True
+        # No MCP tool is mounted under emu (allowed=['ToolSearch']), so a native
+        # tool_call_delta slot is always a Trae-internal loader, and the model also
+        # emits ToolSearch / DeferExecuteTool through the text protocol. Neither
+        # exists on the client (DSH answers "unknown tool"), so a loader never reaches
+        # the client: text-protocol loaders are dropped here, and a native-only turn
+        # is answered by the internal-continuation branch below.
         if emu_parser.calls:
             tool_slots.clear()
-        for offset, (emu_name, emu_args) in enumerate(emu_parser.calls):
-            tool_slots[offset] = {
+        for emu_name, emu_args in emu_parser.calls:
+            if emu_name in _DEFERRED_TOOL_LOADER_NAMES:
+                emu_dropped_loader = True
+                continue
+            tool_slots[len(tool_slots)] = {
                 "id": "call_" + uuid.uuid4().hex[:24],
                 "mapped_name": emu_name,
                 "name": emu_name,
@@ -2284,6 +2362,7 @@ def iter_v5_deltas(v5_resp, terminal_checker=None, status_mapper=None,
                 v5_resp.account, state, tool_slots,
                 client_meta=getattr(v5_resp, "client_meta", None),
                 timeout=getattr(v5_resp, "timeout", 180),
+                message=_EMU_INTERNAL_REDIRECT.format(tag=_EMU_OPEN_TAG[1:-1]) if emu_parser is not None else None,
             )
             cont_resp = V5StreamResponse(
                 cont_raw, state, full_to_orig, turn_count, store=store,
@@ -2306,7 +2385,25 @@ def iter_v5_deltas(v5_resp, terminal_checker=None, status_mapper=None,
                 cont_resp.close()
             return
 
-    if only_loaders:
+    # Native-only emu turn (the tool_result redirect did not take): nothing
+    # client-callable was produced, so the loader name must never reach the client.
+    # While corrective retries remain, fall through to the user-message corrective
+    # below; once they run out, fail loudly. Text-protocol calls that survived the
+    # loader filter above never reach this state.
+    native_stuck = bool(emu_parser is not None and tool_slots and not emu_parser.calls)
+    if native_stuck and getattr(v5_resp, "_emu_retries", 0) >= 2:
+        if state is not None and store is not None:
+            store.invalidate(state)
+        loader_names = ",".join(sorted({
+            str(s.get("mapped_name") or s.get("name") or "ToolSearch")
+            for s in tool_slots.values()
+        }))
+        raise upstream_error_cls(
+            502,
+            "v5/generate emu stuck on %s without MCP tools" % loader_names,
+        )
+
+    if only_loaders and not native_stuck:
         if state is not None and store is not None:
             store.invalidate(state)
         loader_names = ",".join(sorted({
@@ -2319,7 +2416,12 @@ def iter_v5_deltas(v5_resp, terminal_checker=None, status_mapper=None,
         )
 
     finish_is_length = finish_reason in ("length", "max_tokens")
-    if not tool_slots and not has_text and not (has_reasoning and finish_is_length):
+    # A dropped text-protocol loader leaves nothing client-callable; even when the model
+    # prefixed it with text, the turn must not end as plain prose.
+    loader_only = emu_dropped_loader and not tool_slots
+    if native_stuck or loader_only or (
+        not tool_slots and not has_text and not (has_reasoning and finish_is_length)
+    ):
         # Emu models often end a turn with no text and no tool call; a corrective user
         # follow-up on the same server context recovers the tool call.
         if (
@@ -2336,6 +2438,7 @@ def iter_v5_deltas(v5_resp, terminal_checker=None, status_mapper=None,
                     v5_resp.account, state,
                     client_meta=getattr(v5_resp, "client_meta", None),
                     timeout=getattr(v5_resp, "timeout", 180),
+                    message=_EMU_INTERNAL_REDIRECT.format(tag=_EMU_OPEN_TAG[1:-1]) if (loader_only or native_stuck) else None,
                 )
             except urllib.error.HTTPError:
                 cont_raw = None
@@ -2362,6 +2465,11 @@ def iter_v5_deltas(v5_resp, terminal_checker=None, status_mapper=None,
                 return
         if state is not None and store is not None:
             store.invalidate(state)
+        if loader_only:
+            raise upstream_error_cls(
+                502,
+                "v5/generate emu stuck on ToolSearch/DeferExecuteTool after corrective retries",
+            )
         st = 400 if is_content_policy_error(finish_reason) else 502
         raise upstream_error_cls(
             st, _empty_content_detail("v5/generate", seen_events, finish_reason, reasoning_only=has_reasoning))
